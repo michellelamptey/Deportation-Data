@@ -1,0 +1,1129 @@
+---
+title: "Messy Data - Group Project Data Cleaning"
+output: pdf_document
+date: "2026-12-2"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Data Cleaning: detention_stays and detention_stints
+
+**Datasets**: detention_stays, detention_stints
+
+**note**: ***stint*** is a single stint at a single facility; ***stay*** is the full detention in ice custody from initial book-in to final deportation
+
+This document is only for data cleaning and pre-processing the datasets for general use:
+
+- remove duplicate rows and rows outside the project's time window
+
+- removeredundant columns (constant, identical, or the same information in two forms)
+
+- clean up variable types, codes and categories
+
+- document missingness
+
+All processing and feature engineering related to specific questions — including predicting circular transfers from demographic information (binary logistic regression) and predicting circular transfers from facility dummy variables (binary logistic regression as well?) will happen on a separate document. This includes:
+
+- building the outcome
+- dropping variables that come after the prediction point (data leakage)
+- dropping highly correlated variables via automated variable selection
+  - choosing a level of geographic detail
+- feature engineering (incl. date parts, facility dummies)
+- missing imputation fit on the training data only
+
+## Decision log
+
+| Decision | Choice | Where |
+|------------------------|------------------------|------------------------|
+| Time window | Book-ins on or after 2025-01-20 (Trump's second inauguration) | Step 3.1 |
+| Stint duplicates | Drop rows flagged `duplicate_drop_row`, `duplicate_likely`, `duplicate_likely_sameday` | Step 3.2 |
+| Redundancy | Drop only constant, identical, and two-way (code ↔ label) columns | Step 4 |
+| Hierarchies (district → circuit, county → CBSA) | Keep all levels here; each analysis picks one | Step 4 |
+| Age | Keep `age_at_stay_book_in_approximate` only | Step 4.2 |
+| Structural missingness | Recode to an explicit level ("No conviction", ...), not imputed | Step 5.4 |
+| Imputation | Not done here; done inside each analysis after the train/test split | Step 6.4 |
+
+# STEP 1: Load libraries & upload data
+
+## Load packages
+
+```{r}
+# load packages
+library(readxl)
+library(tidyverse)
+library(skimr)
+library(lubridate)
+```
+
+## Upload Dataset 1: detention_stays
+
+```{r}
+detention_stays <- readxl::read_xlsx( path = '/[Users/darialocher/Library/CloudStorage/GoogleDrive-darlocher@gmail.com](mailto:Users/darialocher/Library/CloudStorage/GoogleDrive-darlocher@gmail.com){.email}/.shortcut-targets-by-id/1p4eptok6uc56oAHLiLBQvD-cMEY7fuMn/Fall 2026/Messy Data & Machine Learning/Messy Data Final Project - Fall 2026/Data/detention-stays-latest.xlsx', sheet = 1, range = "A1:BY80000", col_names = TRUE, col_types = c("skip", "numeric", "text", "numeric", "numeric", "numeric", "text", "text", "text", "numeric", "text", "date", "text", "date", "text", "text", "text", "text", "date", "text", "text", "text", "numeric", "text", "text", "text", "date", "date", "text", "text", "skip", "numeric", "numeric", "numeric", "logical", "text", "text", "text", "text", "text", "numeric", "text", "skip", "date", "date", "text", "skip", "date", "date", "text", "skip", "date", "date", "text", "text", "text", "text", "skip", "text", "text", "numeric", "text", "text", "text", "text", "skip", "text", "text", "skip", "text", "text", "text", "text", "skip", "text", "text", "numeric"), guess_max = 1000)
+
+dplyr::glimpse(detention_stays)
+
+detention_stays |> skimr::skim_without_charts()
+```
+
+## Upload Dataset 2: detention_stints
+
+```{r}
+detention_stints <- readxl::read_xlsx( path =
+'/[Users/darialocher/Library/CloudStorage/GoogleDrive-darlocher@gmail.com](mailto:Users/darialocher/Library/CloudStorage/GoogleDrive-darlocher@gmail.com){.email}/.shortcut-targets-by-id/1p4eptok6uc56oAHLiLBQvD-cMEY7fuMn/Fall 2026/Messy Data & Machine Learning/Messy Data Final Project - Fall 2026/Data/detention-stints-latest.xlsx', sheet = 1, range = "A1:BG80000", col_names = TRUE, col_types = c("numeric", "numeric", "numeric", "text", "date", "text", "text", "numeric", "text", "date", "text", "date", "text", "text", "text", "date", "text", "text", "text", "text", "date", "text", "text", "text", "numeric", "text", "text", "text", "date", "date", "text", "text", "skip", "skip", "numeric", "numeric", "skip", "skip", "skip", "skip", "numeric", "numeric", "logical", "text", "text", "text", "numeric", "text", "logical", "logical", "logical", "text", "text", "text", "text", "numeric", "text", "text", "numeric"), # for some reason it sees 77 columns even though there are only 59 so i skipped the last 18 
+guess_max = 1000)
+
+dplyr::glimpse(detention_stints)
+
+detention_stints |> skimr::skim_without_charts()
+```
+
+**note**: "There were 50 or more warnings (use warnings() to see the first 50)" because the data in the excel document wasn't coded with the right data type
+
+**note**: the amount of data was too much. we had to use a sql dataset because it was unwieldy in excel and too large for csv, and only john's computer was fast enough to do this.
+
+## Create the working copy
+
+During development, run everything on a random sample so the code is fast
+
+```{r}
+#set.seed(2026)
+stays  <- slice_sample(detention_stays,  n = 5000)
+stints <- slice_sample(detention_stints, n = 5000)
+```
+
+# STEP 2: Exploratory Analysis to identify problematic variables to drop
+
+## Step 2.1 create the outcome label circular_transfer: 1 if there are duplicate facility names
+
+This is before cleanup so we can filter out irrelevant rows immediately
+
+```{r}
+
+detention_facility_codes_all
+
+head(detention_stays$detention_facility_codes_all)
+
+##### THIS IS AN EXAMPLE OF AN OBSERVATION WITH CIRCULAR TRANSFERS!
+glimpse(detention_stays[6,])
+# detention_stays <- detention_stays |> mutate(
+    # circular_transferred <- ifelse("two facilities names in the list are the same") )
+
+# OPTION 1: split_fac_codes <- unlist(strsplit(tolower(detention_facility_codes_all), "\\W+"))
+
+# "MIAHOLD; FLDSSFS; KRO; KRHUBFL; KRO; KRHUBFL"
+
+# "MIAHOLD; FLDSSFS; KRO; KRHUBFL; KRO; KRHUBFL"
+# if there's more than one duplicate, flag as TRUE
+
+# unique(words[duplicated(split_fac_codes)])
+
+# OPTION 2: map and str_extract_all
+
+#df |> mutate( 
+  # facilities = str_extract_all(tolower(detention_facility_codes_all), "\\b\\w+\\b"),
+  # dups = map(facilities, ~ unique(.x[duplicated(.x)])) )
+
+# circular_transferred <- ifelse(dups != "", TRUE)
+
+# OPTION 3: qdap::duplicates()
+# https://www.rdocumentation.org/packages/qdap/versions/2.4.6.1/topics/duplicates
+# library(qdap)
+# circular_transferred <- duplicates(detention_facility_codes_all, threshold = 1)
+
+#### THIS WAY WORKS !!! 
+sample <- slice_sample(detention_stays, n=1000)
+sample[1:10,] |> 
+  mutate(
+    detention_facility_codes_list = strsplit(detention_facility_codes_all, split = "; ")) |> select(detention_facility_codes_list) |> str()
+
+# add two new columns: circular transfers & ever transferred
+sample <- sample |> mutate(
+    detention_facility_codes_list = strsplit(detention_facility_codes_all, split = "; "),
+    circular_transferred = map_lgl(detention_facility_codes_list, ~any(duplicated(.x))),
+    ever_transferred = if_else(map_int(detention_facility_codes_list, length) > 1, TRUE, FALSE)
+)
+
+sample |> select(detention_facility_first, detention_facility_codes_list,circular_transferred,ever_transferred) |> head()
+sample |> select(detention_facility_codes_list) |> head() |> str()
+
+count(sample, n_stints, circular_transferred)
+
+# strsplit(sample$detention_facility_codes_all, split = "; ")
+# splits the semi-colon separated character string into a list of character strings -> then unlists them 
+
+# alternatively.. if we are curious to look at which are the worst offenders, we could split them into separate rows. this would allow us to:
+# see which are the most common first transfers
+# see which are the most common last transfers
+# which are the most common in multi-transfers or circular-transfers
+# sample |> separate_longer_delim(detention_facility_codes_all, delim = ",")
+```
+
+QUESTION / NEED TO DEAL WITH THIS:
+
+"Hold rooms and hubs (MIAHOLD, KRHUBFL) are revisited routinely as transit points. Your example (KRO → hub → KRO → hub) may be logistics, not a circular transfer. Decide whether to drop hold and hub codes before checking, and write the decision down."
+
+- does this distinction between processing centers and detention centers even matter though? they are both locations that people are detained. \>\> question will prob be determined by the \# of circular transfers we get through this naive interpretation \>\> either way should make a note in the analysis explanation
+
+## Step 2.2 Remove irrelevant dates (too old or too recent)
+
+```{r}
+stays <- stays |>
+  # Remove data from before trump's 2nd inauguration
+  filter(stay_book_in_date_time > mdy("01-06-2024")) |>
+  # Remove recent stays that haven't had the chance yet to become circular / have other details come to fruition
+  mutate(recent_detainee = lubridate::today() - 30 < stay_book_in_date_time) |>
+  filter(!recent_detainee) |>
+  select(-recent_detainee)
+  
+```
+
+## Step 2.3 Remove duplicates
+
+Remove all rows that the researchers believe are likely duplicates (duplicate_drop_row, duplicate_likely, duplicate_likely_sameday)
+
+```{r}
+stays <- stays |>
+  # NOT THESE DUPS - ONLY ON STINTS DATASET 
+  filter(duplicate_drop_row != TRUE) |> 
+  filter(duplicate_likely != TRUE) |> 
+  filter(duplicate_likely_sameday != TRUE)
+# NOTE: These duplicate flags only exist in the detention stints dataset, NOT detention stays
+```
+
+# STEP 3: Basic Feature Selection
+
+## Step 3.1 Remove redundant columns
+
+This step only removes columns that carry *no* information beyond another column:
+
+1.  **Constant** columns (one value or all missing)
+2.  **Identical** columns (exact copies, e.g. `stay_book_in_date_time` and `book_in_date_time_first`)
+3.  **Two-way dependencies**: the same information in two forms, e.g. a code and its label (`most_serious_conviction_code` ↔ `msc_charge`)
+
+What is not dropped here:
+
+- **Highly correlated variables**; automated variable selection in each analysis takes care of them.
+
+- **One-way dependencies** (district → circuit, county → CBSA, facility → state) that are **not** redundant. They are the same place at different levels of detail. They are perfectly collinear if both go into one model, but which level to use is a modeling choice, so each analysis makes it.
+
+**Note**: using any_of to deal with the few variables that aren't in both datasets, so we can use the same data cleaning code when working with the detention_stays and detention_stints datasets.
+
+```{r}
+detention_stays_cleaned <- detention_stays_cleaned |> 
+  select(any_of(
+  
+  # id / data cleaning columns
+  # ONLY ON STINTS
+  -duplicate_drop_row,
+  -duplicate_likely, 
+  -duplicate_likely_sameday,
+  
+  # stats columns
+  !contains("core_based")
+  # -core_based_statistical_area,
+  # -core_based_statistical_area_type,
+  # -core_based_statistical_area_code,
+  
+  # -core_based_statistical_area_code_first,
+  # -core_based_statistical_area_code_last,
+  # -core_based_statistical_area_code_longest,
+  # -core_based_statistical_area_first, 
+  # -core_based_statistical_area_last,
+  # -core_based_statistical_area_longest,
+  # -core_based_statistical_area_type_first,
+  # -core_based_statistical_area_type_last,
+  # -core_based_statistical_area_type_longest
+  )
+)
+```
+
+## Step 3.2 Diagnostics
+
+First, have to identify delete collinear variables
+
+- federal_court_CIRCUIT_of_confinement & federal_court_DISTRICT_of_confinement
+
+- court/district first, longest, last
+
+```{r delete-me}
+
+# trying to determine relationship between circuit and district
+
+# compare first vs. last
+# federal_court_circuit_of_confinement_last & federal_court_district_of_confinement_last
+sum(is.na(detention_stays$federal_court_circuit_of_confinement_last) & !is.na(detention_stays$federal_court_circuit_of_confinement_first)) # 296
+sum(!is.na(detention_stays$federal_court_circuit_of_confinement_last) & is.na(detention_stays$federal_court_circuit_of_confinement_first)) # 1713
+sum(is.na(detention_stays$federal_court_circuit_of_confinement_last) & is.na(detention_stays$federal_court_circuit_of_confinement_first)) # 1421
+# maybe last-value carried forward imputation would be good here?
+
+# relationship between district vs. circuit 
+table(detention_stays$federal_court_circuit_of_confinement_last, detention_stays$federal_court_district_of_confinement_last)
+
+sum(is.na(detention_stays$federal_court_circuit_of_confinement_last) & !is.na(detention_stays$federal_court_district_of_confinement_last)) # 0
+sum(!is.na(detention_stays$federal_court_circuit_of_confinement_last) & is.na(detention_stays$federal_court_district_of_confinement_last)) # 0
+sum(is.na(detention_stays$federal_court_circuit_of_confinement_last) & is.na(detention_stays$federal_court_district_of_confinement_last)) # 1717
+
+first_sample <- sample |> select(contains("first"))
+model <- lm(federal_court_circuit_of_confinement_first ~ ., data = first_sample)
+names(coef(model))[is.na(coef(model))]
+
+length(unique(detention_stays$federal_court_circuit_of_confinement_last)) # 12
+length(unique(detention_stays$federal_court_district_of_confinement_last)) # 78
+length(unique(detention_stays$federal_court_district_of_confinement_last, detention_stays$federal_court_circuit_of_confinement_last)) # 1794
+lm(federal_court_district_of_confinement_last ~ federal_court_circuit_of_confinement_last, data = sample)
+
+# they are uniquely paired to each other, so we should be able to fill in the missing values to be the correct pairing (at least for the 2k above)
+```
+
+```{r diagnostics}
+cols <- names(stays)
+
+# 1. Column profile: type, share missing, number of distinct values
+col_profile <- tibble(
+  col      = cols,
+  type     = map_chr(stays, \(x) class(x)[1]),
+  pct_na   = map_dbl(stays, \(x) mean(is.na(x))),
+  n_unique = map_int(stays, \(x) n_distinct(x, na.rm = TRUE))
+) |>
+  arrange(n_unique, desc(pct_na))
+
+col_profile
+constant_cols <- col_profile |> filter(n_unique <= 1) |> pull(col)
+
+# 2. Identical columns (all values identical, NAs included)
+identical_pairs <- expand_grid(a = cols, b = cols) |>
+  filter(a < b) |>
+  filter(map2_lgl(a, b, \(x, y) identical(stays[[x]], stays[[y]])))
+
+identical_pairs
+
+# 3. Does knowing A tell you B exactly?
+#    min_avg_group stops near-unique columns (IDs, timestamps) from
+#    "determining" everything just because each group has one row.
+determines <- function(df, a, b, min_avg_group = 5) {
+  d <- df |> filter(!is.na(.data[[a]]), !is.na(.data[[b]]))
+  if (nrow(d) == 0 || nrow(d) / n_distinct(d[[a]]) < min_avg_group) return(NA)
+  d |>
+    group_by(.data[[a]]) |>
+    summarise(k = n_distinct(.data[[b]]), .groups = "drop") |>
+    pull(k) |>
+    max() == 1
+}
+
+low_card <- col_profile |>
+  filter(n_unique > 1, n_unique < 0.5 * nrow(stays)) |>
+  pull(col)
+
+fd <- expand_grid(a = low_card, b = setdiff(low_card, constant_cols)) |>
+  filter(a != b) |>
+  mutate(a_determines_b = map2_lgl(a, b, \(x, y) determines(stays, x, y))) |>
+  filter(a_determines_b %in% TRUE) |>
+  mutate(two_way = paste(b, a) %in% paste(a, b)) |>
+  filter(!two_way | a < b) |>          # list each two-way pair once
+  select(a, b, two_way)
+
+fd |> filter(two_way)    # TRULY REDUNDANT: same information, keep one
+fd |> filter(!two_way)   # hierarchies: keep all here, note them for the analyses
+```
+
+*[OUTDATED - DELETE ME] Create correlation matrix to find collinear values in numeric variables. It will tell us the most problematic sets of variables — those that are so collinear that we should only keep only one from the sets*
+
+```{r delete-me}
+num_vars <- sample[sapply(sample, is.numeric)]
+# Compute correlation matrix
+cor_matrix <- cor(num_vars, use = "complete.obs")
+# Keep only the upper triangle to remove duplicates
+cor_matrix[lower.tri(cor_matrix, diag = TRUE)] <- NA
+# find pairs > 0.8
+subset(as.data.frame(as.table(cor_matrix)), abs(Freq) > 0.8)
+
+sample |> select(-initial_bond_set_amount)
+
+# NOTE: this is a redudnant with the work above. need to choose between dealing with age either here or above
+```
+
+*[OUTDATED - DELETE ME] We find that the most problematic are*
+
+- *AGE: birth_year & age_at_stint_book_in_approximate & age_at_stay_book_in_approximate*
+
+- *BOND: bond_posted_amount & initial_bond_set_amount*
+
+- *COURT: federal_court_circuit_of_confinement_first & last*
+
+Read the outputs and fill in the drop list in Step 4.3 (truly redundant):
+
+- `constant_cols`: drop all.
+- `identical_pairs`: drop one of each pair.
+- `fd |> filter(two_way)`: drop one of each pair (keep the readable label, drop the code).
+- `fd |> filter(!two_way)`: drop nothing. Copy the list into the analysis documents as "choose one level."
+
+The earlier circuit/district checks (`length(unique(...))`, `lm(circuit ~ .)`) are replaced by this step: district → circuit shows up in `fd` as a one-way dependency.
+
+## Step 3.3 Age Diagnostics: three measures of the same quantity
+
+`age_at_stay_book_in_approximate`, `age_at_stint_book_in_approximate` and `birth_year` measure the same thing. They aren't exactly identical, so Step 4.1 doesn't catch them, but keeping all three only adds noise. Check how often they agree, using each person's own book-in year rather than a fixed year:
+
+```{r age-check}
+stays |>
+  mutate(age_per_birth_year = year(stay_book_in_date_time) - birth_year) |>
+  summarise(
+    stay_vs_stint  = mean(age_at_stay_book_in_approximate == age_at_stint_book_in_approximate, na.rm = TRUE),
+    stay_vs_birth  = mean(abs(age_at_stay_book_in_approximate - age_per_birth_year) <= 1, na.rm = TRUE),
+    stint_vs_birth = mean(abs(age_at_stint_book_in_approximate - age_per_birth_year) <= 1, na.rm = TRUE),
+    pct_na_stay    = mean(is.na(age_at_stay_book_in_approximate)),
+    pct_na_birth   = mean(is.na(birth_year))
+  )
+
+# (Age computed from birth year is off by one whenever the birthday falls after the book-in date, hence `<= 1`.)
+
+# If they agree, keep `age_at_stay_book_in_approximate`: it's measured at the start of the stay, which is the unit of this dataset. If it is missing more often than `birth_year`, fill it from birth year first:
+
+stays <- stays |>
+  mutate(age_at_stay_book_in_approximate = coalesce(
+    age_at_stay_book_in_approximate,
+    year(stay_book_in_date_time) - birth_year))
+```
+
+## Step 3.4 Drop the truly redundant columns
+
+```{r drop-redundant}
+cols_to_drop <- c(
+  constant_cols,                         # 4.1: no information
+  "most_serious_conviction_code",        # 4.1: two-way with msc_charge
+  "book_in_date_time_first",             # 4.1: identical to stay_book_in_date_time (confirm in identical_pairs)
+  "age_at_stint_book_in_approximate",    # 4.2: same quantity as age_at_stay
+  "birth_year"                           # 4.2: same quantity as age_at_stay
+  # add the rest of identical_pairs$b and the two-way pairs from fd here
+)
+
+stays <- stays |> select(-any_of(cols_to_drop))
+```
+
+Note: `stay_book_in_date_time` stays in the data because the time window and every analysis's train/test split depend on it.
+
+# STEP 4: Clean up variables 
+
+## Step 4.1 Clean up impossible values
+
+deal with impossible values (that seem like data entry errors)
+
+incorrectly coded missing values
+
+```{r}
+stays |>
+  select(where(is.character)) |>
+  pivot_longer(everything(), values_drop_na = TRUE) |>
+  filter(str_detect(value, regex("^(unknown|missing|none|n/?a|0|-)$", ignore_case = TRUE))) |>
+  count(name, value, sort = TRUE)
+```
+
+Recode anything found here to `NA` with `na_if()`, unless it means something real (e.g. "None" for "no conviction").
+
+## Step 4.2 Collapse char variables with too many levels
+
+- final_charge into charge_group
+
+- msc_charge into msc_group
+
+All the patterns now ignore case. Before, `"^Aggravated Felony"` was the only lowercase one, so it would miss an all-caps "AGGRAVATED FELONY" charge that didn't also say "PREVIOUSLY REMOVED".
+
+```{r delete-me}
+# option 1: listwise delete impossible rows
+
+# detention_stays_cleaned |> drop_na() 
+
+
+# option 2: drop problematic variables 
+
+# EXAMPLE: when age_stay != age_stint != birth_year 
+# DIAGNOSIS THE DEPTH OF THE ISSUE:
+# age_at_stint_book_in_approximate 40
+# age_at_stay_book_in_approximate 25 
+# birth_year 1986
+detention_stays_cleaned |> mutate(
+  age_per_birth_year = 2022 - birth_year, # for the sample
+  # 2022 because max(detention_stays$stay_book_in_date_time) = 2022
+  # age_per_birth_year = 2026 - birth_year, # for the full dataset
+  appox_age_vars_match = if_else(
+    age_at_stay_book_in_approximate == age_at_stint_book_in_approximate,
+    TRUE, FALSE),
+  birth_stay_vars_match = if_else(
+    age_at_stay_book_in_approximate == age_per_birth_year,
+    TRUE, FALSE),
+  birth_stint_vars_match = if_else(
+    age_per_birth_year == age_at_stint_book_in_approximate,
+    TRUE, FALSE),
+  all_three_age_vars_match = if_else(
+    age_at_stay_book_in_approximate == age_at_stint_book_in_approximate &
+      age_at_stay_book_in_approximate == age_per_birth_year,
+    TRUE, FALSE),
+  any_two_age_vars_match = if_else(
+    age_at_stay_book_in_approximate == age_at_stint_book_in_approximate |
+      age_at_stay_book_in_approximate == age_per_birth_year |
+      age_at_stint_book_in_approximate == age_per_birth_year,
+    TRUE, FALSE),
+  birth_stint_vars_difference = 
+    age_per_birth_year - age_at_stint_book_in_approximate) |> 
+  select(
+    age_at_stay_book_in_approximate,
+    age_at_stint_book_in_approximate,
+    age_per_birth_year,
+    birth_stint_vars_difference,
+    birth_stay_vars_match,
+    birth_stint_vars_match,
+    appox_age_vars_match,
+    any_two_age_vars_match,
+    all_three_age_vars_match
+  ) |> colMeans()
+# this shows that the birth year nearly always matches (or is very close -- within 32 days), so we can drop two of these redundant variables
+detention_stays_cleaned <- detention_stays_cleaned |> 
+  select(-birth_year, age_at_stint_book_in_approximate)
+
+summary(detention_stays_cleaned)
+
+```
+
+```{r}
+stays |> count(final_charge, sort = TRUE)
+
+add_charge_group <- function(df) {
+  df |>
+    mutate(
+      charge_group = case_when(
+        is.na(final_charge) ~ "No charge recorded",
+        str_detect(final_charge, regex("PREVIOUSLY REMOVED", ignore_case = TRUE)) &
+          str_detect(final_charge, regex("AGGRAVATED FELONY", ignore_case = TRUE)) ~ "Prior removal + agg. felony",
+        str_detect(final_charge, regex("PREVIOUSLY (ORDERED )?REMOVED", ignore_case = TRUE)) ~ "Prior removal, no agg. felony",
+        str_detect(final_charge, regex("^AGGRAVATED FELONY", ignore_case = TRUE)) ~ "Aggravated felony",
+        str_detect(final_charge, regex("CONTROLLED SUBSTANCE|DRUG|MORAL TURPITUDE", ignore_case = TRUE)) ~ "Other criminal grounds",
+        final_charge %in% c("ALIEN PRESENT WITHOUT ADMISSION OR PAROLE - (PWAs)",
+                            "IMMIGRANT WITHOUT AN IMMIGRANT VISA") ~ "No admission / no visa",
+        final_charge %in% c("NONIMMIGRANT OVERSTAY",
+                            "FAILURE TO ATTEND REMOVAL PROCEEDING") ~ "Overstay / missed hearing",
+        .default = "Other"
+      ),
+      charge_group = fct_infreq(charge_group)   # largest group becomes the reference level
+    )
+}
+
+stays <- add_charge_group(stays)
+stays |> count(charge_group, sort = TRUE)
+# check what landed in "Other" and add rules for anything large
+stays |> filter(charge_group == "Other") |> count(final_charge, sort = TRUE)
+```
+
+## Step 4.2 clean up data types
+
+Character variables
+
+- Make sure that we **order** factors correctly (or leave unordered ones correctly unordered)
+
+- Drop character variables that are too unique to be useful in modelling
+
+  - Turn them into new factor variables with fewer groups if possible
+
+```{r delete-me}
+# identify how many unique values each character variable takes on to determine if any should *NOT* be coded as factors
+sample |> select(where(is.character)) |> summarise(across(everything(), n_distinct)) |> t()
+
+# notable character variables with a ton of factor levels are below. 
+# CRIME VARIABLES:
+#final_charge                                    25 # factor
+#final_program                                   14
+#stay_release_reason                             17
+#msc_charge                                      82
+#most_serious_conviction_code                    82
+
+# LOCATION VARIABLES:
+#detention_facility_first                       147
+#detention_facility_longest                     116
+#detention_facility_last                        106
+#city_first                                     111
+#state_first                                     44
+#county_first                                   103
+#federal_court_district_of_confinement_first     58
+#city_longest                                    90
+#state_longest                                   33
+#county_longest                                  80
+
+# diagnose why there are so many levels:
+sample |> pull(final_charge) |> table() |> sort()
+# simplify the number of levels
+sample <- sample |>
+  mutate(charge_group = case_when(
+    is.na(final_charge) ~ "No charge recorded",
+    str_detect(final_charge, "PREVIOUSLY REMOVED") &
+      str_detect(final_charge, "AGGRAVATED FELONY")          ~ "Prior removal + agg. felony",
+    str_detect(final_charge, "PREVIOUSLY (ORDERED )?REMOVED") ~ "Prior removal, no agg. felony",
+    str_detect(final_charge, "^Aggravated Felony")            ~ "Aggravated felony",
+    str_detect(final_charge, regex("CONTROLLED SUBSTANCE|DRUG|MORAL TURPITUDE",
+                                   ignore_case = TRUE))       ~ "Other criminal grounds",
+    final_charge %in% c("ALIEN PRESENT WITHOUT ADMISSION OR PAROLE - (PWAs)",
+                        "IMMIGRANT WITHOUT AN IMMIGRANT VISA") ~ "No admission / no visa",
+    final_charge %in% c("NONIMMIGRANT OVERSTAY",
+                        "FAILURE TO ATTEND REMOVAL PROCEEDING") ~ "Overstay / missed hearing",
+    .default = "UNMATCHED"
+  ),
+  charge_group = fct_infreq(charge_group))   # largest group becomes the reference level
+
+sample |> pull(msc_charge) |> table() |> sort()
+sum(is.na(sample$msc_charge))
+sum(!is.na(sample$msc_charge))
+# collapse into fewer charges
+msc_groups <- list(
+  "Immigration" = c(
+    "Illegal Re-Entry (INA SEC.101(a)(43)(O), 8USC1326 only)",
+    "Illegal Entry (INA SEC.101(a)(43)(O), 8USC1325 only)",
+    "Smuggling Aliens", "False Citizenship",
+    "Immigration (Possess of Fraud. Immigration Docs)"),
+  "DUI / traffic" = c(
+    "Driving Under Influence Liquor", "Driving Under Influence Drugs",
+    "Traffic Offense", "Hit and Run"),
+  "Drug" = c(
+    "Amphetamine - Possession", "Amphetamine - Sell", "Cocaine - Possession",
+    "Cocaine - Sell", "Cocaine - Smuggle", "Heroin - Sell", "Heroin - Smuggle",
+    "Marijuana", "Marijuana - Possession", "Marijuana - Sell", "Marijuana - Smuggle",
+    "Synthetic Narcotic - Possession", "Synthetic Narcotic - Sell",
+    "Synthetic Narcotic - Smuggle", "Drug Possession", "Dangerous Drugs",
+    "Drug Trafficking"),
+  "Violent" = c(
+    "Aggravated Assault - Family-Strongarm",
+    "Aggravated Assault - Gun", "Aggravated Assault - Non-family-Weapon",
+    "Aggravated Assault - Weapon", "Robbery", "Robbery - Business-Gun",
+    "Robbery - Street-Strongarm", "Homicide", "Homicide-Willful Kill-Gun"),
+  "Sex Crimes" = c(
+    "Sex Assault", "Sex Offense", "Rape - Strongarm", "Rape - Remarks",
+    "Statutory Rape - No Force", "Sex Offense Against Child-Fondling",
+    "Lewd or Lascivious Acts with Minor",
+    "Enticement of Minor for Indecent Purposes - via Telecommunications",
+    "Sexual Exploitation of Minor - Prostitution",
+    "Sexual Exploitation of Minor - Sex Performance",
+    "Obscene Material", "Prostitution"),
+  "Property / fraud" = c(
+    "Burglary", "Larceny", "Vehicle Theft",
+    "Unauthorized Use of Vehicle (includes joy riding)",
+    "Possession Stolen Property", "Receive Stolen Property", "Trespassing",
+    "Fraud", "Fraud By Wire", "Fraud - False Statement",
+    "Forgery Of (identify in comments)"),
+  "Public order / weapons / other" = c(
+    "Weapon Offense", "Possession Of Weapon", "Carrying Prohibited Weapon",
+    "Firing Weapon", "Resisting Officer", "Obstruct Police",
+    "Flight To Avoid (prosecution, confinement, etc.)", "Failure To Appear",
+    "Violation of a Court Order", "Evidence - Destroying", "Disorderly Conduct",
+    "Public Order Crimes", "Liquor - Possession", "Smuggling",
+    "Cruelty Toward Wife", "Cruelty Toward Child", "Domestic Violence",
+    "Voluntary - Manslaughter", "Homicide-Negligent Manslaughter-Vehicle",
+    # QUESTION: where should we put these guys? conviction doesn't have them under "violent", should we follow their convention or trust our own instincts?
+    "Assault", "Simple Assault", "Battery",
+    "Indecent Exposure")
+)
+
+sample <- sample |>
+  mutate(msc_group = msc_charge |>
+           fct_collapse(!!!msc_groups, other_level = "UNMATCHED") |>
+           fct_na_value_to_level(level = "No conviction recorded") |>
+           fct_infreq())
+
+# confirm that i haven't just made these two variables collinear
+table(sample$msc_group, sample$conviction)
+
+sample |> pull(stay_release_reason) |> table() |> sort()
+# collapse into fewer groups
+# order of recog; order of humanitarian
+
+sample |> pull(most_serious_conviction_code) |> table() |> sort()
+# msc_charge is equivalent to most_serious_conviction_code
+# drop most_serious_conviction_code
+
+# LOCATION VARIABLES
+# TODO: these should probably be recoded as dummy variables related to each specific facility code / state / county. that would be more informative than individual factors, right?
+#detention_facility_first                       147
+#detention_facility_longest                     116
+#detention_facility_last                        106
+#city_first                                     111
+#state_first                                     44
+#county_first                                   103
+#federal_court_district_of_confinement_first     58
+#city_longest                                    90
+#state_longest                                   33
+#county_longest                                  80
+
+detention_stays_cleaned |> detention_stays_cleaned |> 
+  mutate(
+  # code factors as factors 
+    across(where(is.character), ~ factor(.x, levels = sort(unique(.x))) )
+    ) 
+# code all missing data as NA (actual missingness) rather than "NA" or "", etc.
+# check that missing data isn't coded as "missing" or "0"
+
+sample |> pull(case_category) |> table() |> sort()
+sample |> pull(most_serious_conviction_code) |> table() |> sort()
+
+# trying to find collinear variables
+sample_as_numeric <- sample |> select(-contains("date"), -contains("days"), -contains("facility"), -stay_length_before_transfer) |> mutate(across(everything(), as.factor))
+
+# drop observations that are the only one with their value (bc contrasts can be applied only to factors with 2 or more levels)
+sample_no_na <- sample_as_numeric |> 
+  mutate(across(where(is.character), ~ replace_na(.x, "Missing"))) |> 
+  mutate(across(where(is.numeric), ~ replace_na(.x, 0)))
+
+factor_cols <- names(Filter(is.factor, sample_no_na))
+
+# filter out rows containing rare (unique) values
+for (var_name in factor_cols) {
+  sample_no_na <- sample_no_na |>
+    group_by(.data[[var_name]]) |>
+    filter(n() >= 2) |>
+    ungroup()
+}
+# Clean up unused factor levels left behind
+sample_no_na <- droplevels(sample_no_na)
+
+glimpse(sample)
+library(car)
+
+# 1. Prepare data (keep numeric as numeric, categorical as factor)
+df_clean <- sample_no_na |> 
+  mutate(across(where(is.character), as.factor))
+df_clean <- droplevels(df_clean)
+
+# 2. Fit a model with a dummy numeric outcome (this makes it so that collinearity only depends on predictors)
+df_clean$dummy_y <- rnorm(nrow(df_clean))
+
+sort(sapply(df_clean, function(x) length(unique(x))), decreasing = TRUE)
+
+sort(sapply(sample_no_na, function(x) length(is.na(x))), decreasing = TRUE)
+
+colSums(is.na(df_clean))
+df_clean <- df_clean |> 
+  # drop factors with 0 or 1 level
+  select(!where(\(x) is.factor(x) && nlevels(x) <= 1)) |> 
+  # drop columns with a ton of missingness
+  select(where(~ mean(!is.na(.x)) > 0.7)) |>
+  mutate(
+    birth_year = as.numeric(as.character(birth_year)),
+    n_stints = as.numeric(as.character(n_stints)),
+  )
+
+model <- lm(dummy_y ~ ., data = df_clean)
+summary(model)
+colnames(df_clean)
+alias(model)
+names(coef(model))[is.na(coef(model))]
+model <- lm(dummy_y ~ .-case_status -stay_release_reason_simple -conviction -msc_group -citizenship_country -ever_sees_a_judge, data = df_clean)
+# 3. Calculate VIF
+vif_values <- vif(model)
+print(vif_values)
+
+```
+
+diagnostics \# 2
+
+```{r delete-me}
+# 1. Drop empty and constant columns
+sample |>
+  summarise(across(everything(), list(
+    pct_na   = ~mean(is.na(.x)),
+    n_unique = ~n_distinct(.x, na.rm = TRUE)
+  ))) |>
+  pivot_longer(everything(), names_to = c("col", ".value"),
+               names_pattern = "(.*)_(pct_na|n_unique)") |>
+  arrange(n_unique, desc(pct_na))
+# Anything with n_unique <= 1 carries no information and can go.
+
+# 2. Find identical columns
+cols <- names(sample)
+expand_grid(a = cols, b = cols) %>%
+  filter(a < b) %>%
+  filter(map2_lgl(a, b, ~identical(sample[[.x]], sample[[.y]])))
+
+# 3. Find columns that determine other columns (best for categorical data)
+# Column A determines column B if every value of A maps to exactly one value of B. Some examples: a facility determines its city, state, county and circuit; a conviction code determines its label.
+determines <- function(df, a, b, min_avg_group = 5) {
+  d <- df |> filter(!is.na(.data[[a]]), !is.na(.data[[b]]))
+  if (nrow(d) == 0 || nrow(d) / n_distinct(d[[a]]) < min_avg_group) return(NA)
+  d |> group_by(.data[[a]]) |>
+    summarise(k = n_distinct(.data[[b]]), .groups = "drop") |>
+    pull(k) |> max() == 1
+}
+
+# skip high-cardinality cols (datetimes, near-IDs) – they trivially "determine" everything
+low_card <- cols[map_int(cols, ~n_distinct(sample[[.x]])) < 0.5 * nrow(sample)]
+
+fd <- expand_grid(a = low_card, b = cols) %>%
+  filter(a != b) %>%
+  mutate(a_determines_b = map2_lgl(a, b, ~determines(sample, .x, .y))) %>%
+  filter(a_determines_b)
+
+fd %>% count(a, sort = TRUE)   # columns that explain many others
+
+# If A determines B and B determines A, the two columns hold the same information (for example a code and its label), so keep one. If the dependency only goes one way, B is coarser than A. Which one you keep depends on the level of detail you want in the model.
+
+# 4. Check correlation between numeric columns
+# first convert datetimes, difftime columns and logicals to numbers
+# install.packages("caret")
+library(caret)
+# which column(s) caused the zero-SD warning
+num <- sample %>%
+  mutate(across(where(~inherits(.x, c("POSIXct", "difftime"))), as.numeric),
+         across(where(is.logical), as.numeric)) %>%
+  select(where(is.numeric))
+
+num |> summarise(across(everything(), ~sd(.x, na.rm = TRUE))) |>
+  pivot_longer(everything()) |> filter(is.na(value) | value == 0)
+
+cor(num, use = "pairwise.complete.obs") %>%
+  as.data.frame() %>% rownames_to_column("a") %>%
+  pivot_longer(-a, names_to = "b", values_to = "r") %>%
+  filter(a < b, abs(r) > 0.9) %>%
+  arrange(desc(abs(r)))
+
+caret::findCorrelation(cm, cutoff = 0.9) 
+# it will suggest which column from each correlated group to drop.
+#  drop final_order_date or number_of_days_before_transfer_they_saw_A_judge
+# drop book_out_date_time_last or stay_book_out_date_time
+# drop 7 book_in_date_time_last or stay_book_in_date_time
+# drop book_out_date_time_last or book_out_date_time_longest
+# drop book_out_date_time_longest or stay_book_out_date_time
+
+na_mat <- sample %>% mutate(across(everything(), is.na))
+expand_grid(a = cols, b = cols) %>% filter(a < b) %>%
+  filter(map2_lgl(a, b, ~identical(na_mat[[.x]], na_mat[[.y]]) & any(na_mat[[.x]])))
+# Columns that are always missing on the same rows usually come from the same source or apply to the same subgroup. 
+# ethnicity and felon look as if they're only filled in for ICE criminal-program cases.
+
+m <- lm(y ~ ., data = model_df)
+alias(m)        # exact linear dependencies (NA coefficients)
+car::vif(m)     # near-collinearity; GVIF^(1/(2*Df)) > ~2.2 is a common flag
+
+detention_stays$detention_facility_codes_all
+
+cm <- cor(num, use = "pairwise.complete.obs")
+cm[is.na(cm)] <- 0
+findCorrelation(cm, cutoff = 0.9, names = TRUE)
+
+```
+
+`fct_collapse()` warns about any listed charge that doesn't appear in the data – you can ignore warnings
+
+```{r}
+stays |> count(msc_charge, sort = TRUE)
+
+msc_groups <- list(
+  "Immigration" = c(
+    "Illegal Re-Entry (INA SEC.101(a)(43)(O), 8USC1326 only)",
+    "Illegal Entry (INA SEC.101(a)(43)(O), 8USC1325 only)",
+    "Smuggling Aliens", "False Citizenship",
+    "Immigration (Possess of Fraud. Immigration Docs)"),
+  "DUI / traffic" = c(
+    "Driving Under Influence Liquor", "Driving Under Influence Drugs",
+    "Traffic Offense", "Hit and Run"),
+  "Drug" = c(
+    "Amphetamine - Possession", "Amphetamine - Sell", "Cocaine - Possession",
+    "Cocaine - Sell", "Cocaine - Smuggle", "Heroin - Sell", "Heroin - Smuggle",
+    "Marijuana", "Marijuana - Possession", "Marijuana - Sell", "Marijuana - Smuggle",
+    "Synthetic Narcotic - Possession", "Synthetic Narcotic - Sell",
+    "Synthetic Narcotic - Smuggle", "Drug Possession", "Dangerous Drugs",
+    "Drug Trafficking"),
+  # UCR "violent crime": murder & non-negligent manslaughter, rape, robbery, aggravated assault
+  "Violent" = c(
+    "Aggravated Assault - Family-Strongarm",
+    "Aggravated Assault - Gun", "Aggravated Assault - Non-family-Weapon",
+    "Aggravated Assault - Weapon", "Robbery", "Robbery - Business-Gun",
+    "Robbery - Street-Strongarm", "Homicide", "Homicide-Willful Kill-Gun",
+    "Voluntary - Manslaughter"),
+  "Sex crimes" = c(
+    "Sex Assault", "Sex Offense", "Rape - Strongarm", "Rape - Remarks",
+    "Statutory Rape - No Force", "Sex Offense Against Child-Fondling",
+    "Lewd or Lascivious Acts with Minor",
+    "Enticement of Minor for Indecent Purposes - via Telecommunications",
+    "Sexual Exploitation of Minor - Prostitution",
+    "Sexual Exploitation of Minor - Sex Performance",
+    "Obscene Material", "Prostitution"),
+  "Property / fraud" = c(
+    "Burglary", "Larceny", "Vehicle Theft",
+    "Unauthorized Use of Vehicle (includes joy riding)",
+    "Possession Stolen Property", "Receive Stolen Property", "Trespassing",
+    "Fraud", "Fraud By Wire", "Fraud - False Statement",
+    "Forgery Of (identify in comments)"),
+  "Public order / weapons / other" = c(
+    "Weapon Offense", "Possession Of Weapon", "Carrying Prohibited Weapon",
+    "Firing Weapon", "Resisting Officer", "Obstruct Police",
+    "Flight To Avoid (prosecution, confinement, etc.)", "Failure To Appear",
+    "Violation of a Court Order", "Evidence - Destroying", "Disorderly Conduct",
+    "Public Order Crimes", "Liquor - Possession", "Smuggling",
+    "Cruelty Toward Wife", "Cruelty Toward Child", "Domestic Violence",
+    "Homicide-Negligent Manslaughter-Vehicle",   # negligent: not UCR violent crime
+    "Assault", "Simple Assault", "Battery",      # simple assault: not UCR violent crime
+    "Indecent Exposure")
+)
+
+add_msc_group <- function(df) {
+  df |>
+    mutate(msc_group = msc_charge |>
+             fct_collapse(!!!msc_groups, other_level = "Other") |>
+             fct_na_value_to_level(level = "No conviction recorded") |>
+             fct_infreq())
+}
+
+stays <- add_msc_group(stays)
+
+# msc_group should refine conviction, not duplicate it:
+# every "No conviction recorded" row should have conviction == FALSE/"No"
+stays |> count(msc_group, conviction)
+```
+
+### Step 2.7.1 Identify problem columns
+
+MODELING CHOICE / ISSUE: 2.7.1 drops every location variable except circuit, including state_first and detention_facility_first. Those are probably your strongest predictors, since transfer patterns run through facility networks. Consider lumping facilities with fct_lump_n() instead.
+
+Or do MLM using the facility codes as grouping variables??
+
+```{r delete-me}
+# which location variable should we keep?
+detention_stays |> select(ends_with("first")) |> colnames()
+length(table(detention_stays$detention_facility_first))
+length(table(detention_stays$city_first))
+length(table(detention_stays$core_based_statistical_area_first))
+length(table(detention_stays$core_based_statistical_area_type_first))
+length(table(detention_stays$federal_court_district_of_confinement_first))
+length(table(detention_stays$federal_court_circuit_of_confinement_first))
+
+# which conviction should we keep?
+table(detention_stays$conviction)
+table(detention_stays$book_in_criminality)
+
+table(detention_stays$case_threat_level, detention_stays$conviction, useNA="always")
+table(detention_stays$case_threat_level, detention_stays$book_in_criminality, useNA="always")
+
+# DROP COLUMNS!
+sample <- sample |> 
+  select(
+    # keep 1 msc variable
+    -most_serious_conviction_code,
+    # keep 1 age variable
+    -age_at_stay_book_in_approximate, -age_at_stint_book_in_approximate,
+    # keep 1 final order variable
+    -final_order_before_book_in,
+    # keep 1 bond posted amount
+    -initial_bond_set_amount,
+    # keep 1 book in date
+    -stay_book_in_date_time,
+    # chronologically problematic columns
+    -stay_length_days,
+    #-n_stays,
+    -starts_with("book_out_"),
+    # keep 1 location variable for each facility type (first, last, longest)
+      # keep federal_court_circuit_of_confinement_first
+      -starts_with("city_"),
+      -starts_with("county_"),
+      -starts_with("state_"),
+      -starts_with("detention_facility_"),
+      -starts_with("state_"),
+      -starts_with("core_based_statistical_area_"),
+      -starts_with("core_based_statistical_area_type_"),
+      -starts_with("federal_court_district_of_confinement_"),
+    # keep 1 criminality, conviction
+    -book_in_criminality
+    # drop either msc_group (more groups) or conviction (fewer groups)
+    # keep one 1 final program, apprehension_final_program_group
+    #-final_program,
+    #-entry_status
+    
+    # keep 1 stay release reason, drop stay_release_reason
+    -stay_release_reason_simple
+    )
+
+
+sample <- sample |> mutate(
+  # since case_threat_level is NA for no conviction, I'm setting NA values to be far away from the actual threats
+  case_threat_level = if_else(is.na(case_threat_level), 10, case_threat_level),
+  # simplify dates into months and years
+  final_order_date = year(final_order_date),
+  book_in_date_time_first_month = month(book_in_date_time_first),
+  book_in_date_time_first_year = year(book_in_date_time_first),
+  # or maybe just round to nearest month?
+  book_in_date_time_first_year = round_nearest_month(book_in_date_time_first)
+) |>
+  select(-book_in_date_time_first)
+
+
+```
+
+## Step 4.3 Structural missingness
+
+Some variables are missing because they don't apply, not because the value is unknown. For example, `case_threat_level` only exists for people with a conviction. These should become an explicit category, not be imputed.
+
+```{r}
+# confirm the pattern before recoding: NA threat level should line up with no conviction
+stays |> count(conviction, is.na(case_threat_level))
+
+add_structural_levels <- function(df) {
+  df |>
+    mutate(case_threat_level = case_threat_level |>
+             as.character() |>
+             replace_na("No conviction") |>
+             factor() |>
+             fct_relevel("No conviction"))
+}
+
+stays <- add_structural_levels(stays)
+```
+
+Add any other structurally missing variables you find in Step 6.2 (e.g. `ethnicity` and `felon` if they turn out to be recorded only for criminal-program cases) to `add_structural_levels()`.
+
+## Step 4.4 Convert remaining character columns to factors
+
+Location variables (`detention_facility_first`, `state_first`, `county_first`, ...) stay as factors with all their levels. Turning them into dummy variables, lumping rare facilities, or using facilities as a grouping variable in a multilevel model are modeling choices for each analysis.
+
+```{r factors}
+stays <- stays |>
+  mutate(across(where(is.character), as.factor))
+
+# variables with very many levels: candidates for lumping in the analyses
+stays |>
+  select(where(is.factor)) |>
+  summarise(across(everything(), nlevels)) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "n_levels") |>
+  arrange(desc(n_levels))
+```
+
+## Step 4.5 Apply the same recodes to `stints`
+
+```{r stints-recodes}
+stints <- stints |>
+  add_charge_group() |>
+  add_msc_group() |>
+  add_structural_levels() |>
+  # at the stint level, the stint age is the right one: keep it, drop the stay age
+  select(-any_of(c(setdiff(cols_to_drop, "age_at_stint_book_in_approximate"),
+                   "age_at_stay_book_in_approximate"))) |>
+  mutate(across(where(is.character), as.factor))
+```
+
+# STEP 5: Missing Data
+
+First, understand missingness patterns in the dataset.
+
+Then we can decide how we want to deal with missing data (e.g. drop listwise or impute the missing values via Multiple Imputation via MICE — and which ones? probably only high-missingness risk fields like case_threat_level and felon?)
+
+```{r delete-me}
+library(miceadds) 
+library(mice) 
+library(mi) 
+
+data.frame( 
+  "number_missing" = colSums(is.na(detention_stays_cleaned)), 
+  "prop_missing" = colSums(is.na(detention_stays_cleaned))/nrow(detention_stays_cleaned) ) |>
+  arrange(desc(prop_missing)) 
+```
+
+This shows that the most problematic ones are
+
+- Those missing \> 50% (what is our chosen threshold?)
+
+- Thematically related ones (that were all collected at the same time, e.g. bond related variables) have the same missingness patterns
+
+```{r}
+missing_summary <- tibble(
+  variable       = names(stays),
+  number_missing = colSums(is.na(stays)),
+  prop_missing   = colMeans(is.na(stays))
+) |>
+  filter(number_missing > 0) |>
+  arrange(desc(prop_missing))
+
+missing_summary
+```
+
+## Step 5.1 Plots of missing data patterns
+
+```{r delete-me}
+# using a small sample for ease of debugging
+
+sample <- detention_stays_cleaned |> slice_sample(n=1000)
+md.pattern(sample, rotate.names=TRUE)
+
+md.pattern(detention_stays_cleaned, rotate.names=TRUE)
+# this shows that there are 14 missing data patterns 
+# the most problematic is the one that 1200 are missing 
+
+missing_df <- sample |> mutate(
+  final_order_date = as.numeric(final_order_date)) |>
+  select(religion, initial_bond_set_amount, case_threat_level, msc_charge, ethnicity, felon, departure_country, final_charge, final_order_date) |> data.frame() |> missing_data.frame() %>t% image() %>t% hist()
+
+# Below are tables showing the differences in values of fully observed variables in a complete case sample vs. the sample that would be omitted in a complete case analysis
+
+detention_stays_cleaned_omit <- sample[!complete.cases(sample),]
+detention_stays_cleaned_fullobs <- sample[complete.cases(sample),]
+
+# MODELING CHOICE: Decide which of these variables we care most about. We should only do this work for variables we know we won't drop later.
+results_table <- matrix(nrow=2, ncol=2) 
+colnames(results_table) <- c("Fully observed variables", "Omitted sample")
+rownames(results_table) <- c("n_stays", "ever_sees_a_judge")
+
+# print pretty
+results_table["n_stays",] <- c( 
+  mean(detention_stays_cleaned_fullobs$n_stays),
+  mean(detention_stays_cleaned_omit$n_stays) )
+
+results_table["ever_sees_a_judge",] <- c(
+  mean(detention_stays_cleaned_fullobs$ever_sees_a_judge),
+  mean(detention_stays_cleaned_omit$ever_sees_a_judge) )
+
+results_table <- round(results_table,1) 
+
+library(sur)
+library(kableExtra) 
+knitr::kable(results_table, "simple") |> 
+  kable_styling(latex_options = "striped") |> 
+  column_spec(2, bold = TRUE, italic = TRUE)
+```
+
+## Step 5.2 Which variables are missing together
+
+Columns that are missing on exactly the same rows usually come from the same source, or only apply to one subgroup (structural missingness, see Step 4.3).
+
+```{r missing-groups}
+na_cols <- names(stays)[map_lgl(stays, anyNA)]
+
+na_groups <- tibble(
+  col       = na_cols,
+  n_missing = map_int(na_cols, \(x) sum(is.na(stays[[x]]))),
+  pattern   = map_chr(na_cols, \(x) paste(which(is.na(stays[[x]])), collapse = ","))
+) |>
+  group_by(pattern) |>
+  filter(n() > 1) |>
+  summarise(n_missing = first(n_missing),
+            columns   = paste(col, collapse = ", "),
+            .groups   = "drop") |>
+  select(-pattern) |>
+  arrange(desc(n_missing))
+
+na_groups
+# GO BACK TO STEP 4.3 AND DELETE THESE NOW 
+```
+
+## Step 5.3 First vs. last values
+
+From the earlier circuit check: when a `_first` value is missing, is the `_last` value often observed? If so, you could fill one from the other. Note that this only works in the "first from last" direction for analyses that are allowed to use information from the end of the stay.
+
+```{r first-last}
+tibble(first = str_subset(names(stays), "_first$")) |>
+  mutate(last = str_replace(first, "_first$", "_last")) |>
+  filter(last %in% names(stays)) |>
+  mutate(
+    only_first_missing = map2_int(first, last, \(f, l) sum(is.na(stays[[f]]) & !is.na(stays[[l]]))),
+    only_last_missing  = map2_int(first, last, \(f, l) sum(!is.na(stays[[f]]) & is.na(stays[[l]]))),
+    both_missing       = map2_int(first, last, \(f, l) sum(is.na(stays[[f]]) & is.na(stays[[l]])))
+  )
+```
+
+# STEP 6: Save
+
+```{r save}
+saveRDS(stays,  file.path(data_dir, "stays_clean.rds"))
+saveRDS(stints, file.path(data_dir, "stints_clean.rds"))
+```

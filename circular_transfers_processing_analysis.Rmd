@@ -1,0 +1,458 @@
+---
+title: "circular_transfers_processing_analysis"
+output: pdf_document
+date: "2026-12-03"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Research Question 1: What Predicts Circular Transfers?
+
+**Dataset**: detention_stays
+
+**Research Question:** What predicts whether a detention stay includes a circular transfer?
+
+**Unit:** one stay (`stays_clean.rds` from `data_cleaning.Rmd`)
+
+**Outcome:** `circular_transfer` = 1 if the stay's sequence of facilities returns to a facility it already left (A → B → A), 0 otherwise
+
+**Prediction point: initial book-in.** Only information known at the first book-in may be used as a predictor. This one rule settles most of the open "MODELING CHOICE" questions (see Step 3).
+
+# Step 1: Load the cleaned data
+
+```{r}
+library(tidyverse)
+library(lubridate)
+
+data_dir <- "~/Library/CloudStorage/GoogleDrive-darlocher@gmail.com/.shortcut-targets-by-id/1p4eptok6uc56oAHLiLBQvD-cMEY7fuMn/Fall 2026/Messy Data & Machine Learning/Messy Data Final Project - Fall 2026/Data"
+
+stays <- readRDS(file.path(data_dir, "stays_clean.rds"))
+```
+
+# Step 2: DATA PROCESSING (unique to circular transfers)
+
+Different approaches to the circular transfer question:
+
+1)  which facilities have the most common transfers? (first, last, most circular transfers, most transfers period)
+
+--\> create dummy variables for each facility
+
+2)  which demographics of the detainee predict transfers? (IGNORING FACILITY INFO)
+
+Note
+
+1.  **Collapse consecutive repeats first** (`rle()`). "KRO; KRO" is two stints in a row at the same facility. That can be a data artifact or a booking change without moving, not a circular transfer.
+2.  **Split on `;` and trim spaces** instead of splitting on exactly `"; "`, in case the spacing varies.
+
+**Hold rooms and hubs.** Your note asks whether the difference between processing centers and detention centers matters, since people are detained in both. A reasonable answer: compute the outcome both ways, report how many stays change, and choose one.
+
+- If few stays change, the choice doesn't matter much. Use the simple version and say so.
+- If many change, the hub version mostly measures routine transport logistics, so the version without hubs is the better measure of "being moved back and forth."
+
+```{r}
+split_codes <- function(x) map(str_split(x, ";"), \(v) str_trim(v[v != ""]))
+
+is_circular <- function(codes) any(duplicated(rle(codes)$values))
+
+# look at the codes to decide what counts as a hold room / hub
+stays |>
+  mutate(codes = split_codes(detention_facility_codes_all)) |>
+  unnest(codes) |>
+  count(codes, sort = TRUE) |>
+  filter(str_detect(codes, "HOLD|HUB"))
+
+hold_hub_pattern <- "HOLD|HUB"   # adjust after looking at the list above
+
+stays <- stays |>
+  mutate(
+    facility_seq       = split_codes(detention_facility_codes_all),
+    facility_seq_nohub = map(facility_seq, \(v) v[!str_detect(v, hold_hub_pattern)]),
+    ever_transferred   = map_int(facility_seq, \(v) length(rle(v)$values)) > 1,
+    circular_naive     = map_lgl(facility_seq, is_circular),
+    circular_nohub     = map_lgl(facility_seq_nohub, is_circular)
+  )
+
+# how much does the hub decision matter?
+stays |> count(circular_naive, circular_nohub)
+
+stays <- stays |>
+  mutate(circular_transfer = circular_nohub)   # or circular_naive: record the decision
+
+stays |> count(ever_transferred, circular_transfer)
+```
+
+## Step 2.1 Restrict to relevant rows
+
+- **Measure from the end of the data, not from `today()`.** The data stops at the date of the extract, not today, and `today()` changes every time you knit.
+- **Choose the cutoff from the data.** 30 days is probably too short. Look at how long it usually takes circular stays to return to a facility, and cut off around the 90th percentile of that.
+
+```{r}
+data_end <- max(stays$stay_book_in_date_time, na.rm = TRUE)   # better: the extract date, if documented
+
+# how long into the stay do circular transfers become visible?
+# (needs the stints data: time from stay book-in to the book-in of the
+#  first stint that returns to an earlier facility)
+
+min_follow_up <- days(90)   # set from the distribution above
+
+stays <- stays |>
+  filter(stay_book_in_date_time <= data_end - min_follow_up)
+```
+
+## Step 2.2 Drop leaky variables
+
+Everything that is only known after the initial book-in has to go. These were the "Outstanding issues" in the cleaning document:
+
+- **The facility list itself** (`detention_facility_codes_all`, `facility_seq*`) defines the outcome.
+- **`_last` and `_longest` variables, `n_stints` and stay length:** a `_last` that differs from `_first` means a transfer happened, so these reveal the outcome.
+- **Release and departure variables** (`release_*`, `stay_release_reason*`, `departed_date`, `departure_country`, `book_out_*`) happen at the end of the stay.
+- **`bond_posted_amount`:** bond is posted after book-in and usually leads to release.
+- **`final_order_date`:** keep only the part known at book-in. `final_order_before_book_in` (an existing order) is a legitimate, non-leaking predictor.
+- **`ever_sees_a_judge`, `already_seen_a_judge`, `stay_length_before_transfer`:** don't build these at all. Note that a final order doesn't mean the person saw a judge: expedited removal and reinstatement orders come from ICE. If you want a judge variable, build it from `case_category` or `final_program`.
+
+```{r drop-leakage}
+leaky_cols <- c(
+  "detention_facility_codes_all", "facility_seq", "facility_seq_nohub",
+  "ever_transferred", "circular_naive", "circular_nohub",
+  "n_stints", "n_stays", "stay_length_days",
+  "departed_date", "departure_country",
+  "bond_posted_amount", "final_order_date"
+)
+
+stays_model <- stays |>
+  select(-any_of(leaky_cols),
+         -ends_with("_last"), -ends_with("_longest"),
+         -contains("release"), -contains("book_out"))
+
+# check what is left: every remaining column should be known at book-in
+names(stays_model)
+# Check the remaining columns by hand against that rule. `initial_bond_set_amount` and `case_status`, for example, depend on *when* they were recorded.
+```
+
+## Step 2.3 Choose a level of detail for location & dates
+
+From the cleaning document: district → circuit, county → CBSA and facility → city/state are hierarchies. Use **one level per hierarchy**, otherwise the coarse dummies are exact sums of the fine ones.
+
+Options:
+
+- `state_first` alone: few levels, easy to interpret
+- `detention_facility_first` lumped with `fct_lump_min(min = 30)`: the most detail, likely the strongest predictor since transfers run through facility networks
+- **Multilevel model** with a random intercept per first facility (`lme4::glmer(circular_transfer ~ ... + (1 | detention_facility_first), family = binomial)`): handles many facilities well without one dummy for each. A good second model to compare against glmnet.
+
+```{r location}
+stays_model <- stays_model |>
+  mutate(detention_facility_first = fct_lump_min(detention_facility_first, min = 30, other_level = "Other facility")) |>
+  select(-any_of(c("city_first", "county_first",
+                   "federal_court_circuit_of_confinement_first",
+                   "core_based_statistical_area_first")))   # keep the levels you chose
+```
+
+Keep `stay_book_in_date_time` until after the train/test split (the split uses it), then replace it with features:
+
+```{r date-features}
+stays_model <- stays_model |>
+  mutate(book_in_month = floor_date(as_date(stay_book_in_date_time), "month"),
+         book_in_month_of_year = month(stay_book_in_date_time, label = TRUE))
+```
+
+## Step 2.4 Feature selection
+
+```{r delete-me}
+detention_stays_cleaned <- detention_stays_cleaned |> 
+  select(any_of(
+    # chronologically later variables related to release
+    contains("release"),
+    #-release_within_60_days, -release_within_90_days, -stay_release_reason,
+    #-stay_release_reason_simple, 
+    contains("longest"),
+    # -book_in_date_time_longest,
+    #-detention_facility_longest,
+    #-book_in_date_time_longest, 
+    #-book_out_date_time_longest,
+    contains("last"),
+    #-detention_facility_last,
+    contains("book_out")
+    #-stay_book_out_date_time, # STINTS ONLY 
+    #-book_out_date_time_first, # STAYS ONLY detention_facility_longest,
+    
+    -departed_date, -departure_country,
+    # the full stay: stay_book_out_date_time - stay_book_in_date_time 
+    -n_stints,
+    -n_stays,
+    -stay_length_days, 
+    -stint_length_days, 
+    -detention_facility_codes_all,
+  )
+  )
+```
+
+MODELING CHOICE: what to do with all these "longest" vars? we only want to have info before a transfer and this reflects info potentially after the transfer?
+
+MODELING CHOICE: Do we remove entries from rows that have dates after the transfer? e.g. see a judge after a transfer? the final order if it falls after book-in?
+
+# Step 3: Train/test split
+
+Train on earlier book-ins, test on later ones. That matches how the model would be used.
+
+```{r split}
+split_date <- quantile(stays_model$stay_book_in_date_time, 0.7, type = 1)
+
+train <- stays_model |> filter(stay_book_in_date_time <= split_date)
+test  <- stays_model |> filter(stay_book_in_date_time >  split_date)
+
+c(train = nrow(train), test = nrow(test))
+c(train = mean(train$circular_transfer), test = mean(test$circular_transfer))
+```
+
+# Step 4: Missing Data
+
+QUESTION: Which missing data imputation method do we want to use?
+
+**Complete case analyses**: aka listwise deletion: Drop observations with missing data – this is the default for regression analysis. Weaknesses include that you lose power and it is biased if the data is MAR or MNAR.
+
+**Mean imputation** of predictors: Fill in missing values of a variable with the mean of the variable. You get an accurate mean for target variable, but washes out correlations with other variables — it underestimates variance, causing an inflated number of false positives. Also, it can make truly skewed data look more normal when they shouldn't be
+
+**Dummy variable method** for missingness in predictors: Fill in missing values with 0’s (or the mean) and create a new variable that is an indicator for missingness for the original variable with missing data, run a complete case analysis with the missing data indicator variable as a covariate. This gives unbiased estimates because distribution of covariates (incl. their missingness) is balanced at assignment due to RCT, but it does not work for missing outcome data or observational data.
+
+**Last-value carried forward** (if applicable): Missing values are filled in with the most recent observed value for that observation. This method biases the treatment effect toward zero because of regression to the mean; underestimates standard errors, and it can cause overstated treatment effect because data is more often missing in control.
+
+**Nonresponse weighting** drops missing observations and upweight other observations that are similar to them. When there are multiple variables with missing values, like in this situation, you create a single weight per observation and build a model to predict if a value is observed using complete variables (You drop an observation if there is no match in the full set). Next, you create normalized weights by multiplying weights by overall missingness. This method is not good for many incomplete variables or a variable missing most observations, and it is also not good for values with probabilities close to 1 or 0, because extreme weights create standard errors.
+
+**Regression imputation** works by using the complete case sample to build a model predicting each missing variable, which you then use to predict the missing values of the incomplete variable for observations missing that variable. Under MCAR, this method creates unbiased estimates of the means; and under MCAR, you can get unbiased regression weights if the variables that explain missingness are included in the missing model. This is why I have included all possible variables in my missing models, to hopefully capture enough information to successfully impute the missing values. The weakness of this approach is that imputed values fall perfectly on the regression line, which underestimates variance and overinflates correlations, leading to false positives. Also, imputed values could be out of range of actual data, which might be an issue if you need your values to all be plausible.
+
+**Regression imputation with noise** follows the same process as regression imputation for the first few steps, but then it adds on an additional step of adding noise to the estimates. This noise is directly derived from the observed data's residuals, so it preserves regression weights and correlations. The weakness with this approach is the same as regression imputation: they both assume we know the right model and are using the right parameters.
+
+**Chained equation multiple imputation (MICE)** is the most complex method. It is a Markov Chain with fully conditional specifications. This means that they a) have fully explored the state space, b) do not oscillate between different state, c) all interesting parts can be reached infinitely often, at least from almost all starting points. The process is to create a series of complete datasets (standard: 100) where missing values have been imputed each time anew; and then use these datasets to perform CCA and combine results. Using different starting values helps us reflect sampling variability, and adding noise reflects model uncertainty.
+
+- Compared to the other methods above, it has weaker assumptions about the missing data mechanism in the dataset, and it easy handles complicated missing data patterns and different types of data structures because it defines a separate model for each variable with missing data, using the other variables as predictors. Nonetheless, since it's based on a regression, you have have to rely on modeling (parametric) assumptions, including assuming a homoscedastic relationship between imputed and predictor variables. Further, your imputation model must be congenial / consistent with your analytic model, meaning that it includes at least every variable in the analytic model, as well as variable transformations (log transformations, interaction terms, or recodes of a continuous variable into a categorical form) so it can produce the best guess at potential outcomes and our confidence in them. Otherwise you might underestimate the association between parameters of interest and lose power to detect non-linearities and statistical interactions.
+
+- Advantages include that the confidence intervals have the correct coverage because each imputed value includes a random component whose magnitude reflects the extent other variables in the imputation model cannot predict its true values. Coming together, these magnitudes provide a measure of the uncertainty around the “truthfulness” of the estimates. Another advantage is that, the more datasets youimpute, the more efficient the parameter estimates and the more accurate the estimates of the standard errors are about the uncertainty of the missing values. Relatedly: it doesn't throw away data – it uses all available information, and it maintains relationship between variables so it can more accurately estimate model parameters of interest than complete case analysis. The final advantage that I'll cover here is that you only have to impute once, and then you can use this dataset run lots of different analyses. This allows a lot of different analyses and allows for the release of public use imputed datasets, since they are accurate in analysis while maintaining anonymity of observations.
+
+- MICE has a lot of advantages, but one disadvantage is that imputed values don't represent "real" values; instead, they capture / reproduce the variance/covariance matrix of a complete dataset (had we not had missing data). This might confuse non-statisticians who are looking at our dataset. Their confusion might also extend to the process: why are we running so many iterations? They might think it's because we are trying to p-hack.
+
+Compare different imputation methods to see which change the data the least:
+
+```{r}
+# Complete case analyses
+sample <- sample |> mutate(judge_info_missing = is.na(ever_sees_a_judge))
+
+cca_circular_transfers <- summary(glm(circular_transferred ~ bond_posted_amount+ ever_sees_a_judge, 
+                     family = binomial, data = sample))
+cca_judge_info <- summary(glm(judge_info_missing ~ 0 + bond_posted_amount+ ever_sees_a_judge + book_in_date_time_first_year, 
+                     family = binomial, data = sample))
+
+# Mean imputation of predictors
+mi_imp <- sample |> mutate(
+  bond_posted_amount= ifelse(is.na(bond_posted_amount), mean(bond_posted_amount, na.rm=T), bond_posted_amount),
+  ever_sees_a_judge = ifelse(is.na(ever_sees_a_judge),mean(ever_sees_a_judge, na.rm=T), ever_sees_a_judge))
+
+mi_1 <- summary(glm(circular_transferred ~ bond_posted_amount+ ever_sees_a_judge, family = binomial, data = mi_imp))
+mi_3 <- summary(glm(judge_info_missing ~ 0 + bond_posted_amount+ ever_sees_a_judge + msc_group, family = binomial, data = mi_imp))
+
+cca_circular_transfers
+mi_circular_transfers
+cca_judge_info
+mi_circular_transfers
+
+```
+
+## Step 4.2 Multiple Imputation to fill in high missing variables
+
+```{r}
+# code here
+num_cols <- train |> select(where(is.numeric)) |> names()
+train_medians <- train |> summarise(across(all_of(num_cols), \(x) median(x, na.rm = TRUE)))
+
+impute_with <- function(df, medians) {
+  df |>
+    mutate(across(all_of(num_cols), list(missing = is.na), .names = "{.col}_missing")) |>
+    mutate(across(all_of(num_cols), \(x) replace_na(x, medians[[cur_column()]]))) |>
+    mutate(across(where(is.factor), \(x) fct_na_value_to_level(x, "Missing")))
+}
+
+train_impute <- impute_with(train, train_medians)
+test_impute  <- impute_with(test,  train_medians)    # test uses TRAINING medians
+
+# ...if we do MICE we need to do missing data methods check
+plot(test_impute, layout = c(2, 6), main = "MICE convergence plots")
+densityplot(test_impute, ~ stay_book_out_date_time+ ever_sees_a_judge + bond_posted_amount, 
+            layout = c(2, 3), 
+            main = "Imputation method: pmm")
+Rhat.mice(data_impute) 
+```
+
+## Step 3.1 Feature engineering: Create new variables for analysis
+
+New variables that summarize information in other variables better.
+
+- Already seen a judge (before transfer): binary
+
+- Ever sees a judge (any time during detention): binary
+
+- number_of_days_before_transfer_they_saw_A_judge: numeric, count in days
+
+- stay_length_before_transfer: numeric, count in days
+
+- binary indicator: "do these two cols that should agree not agree" - create new column indicating disagreements between crime variables. does this disagreement / grey area predict circular transfers?
+
+1 approach: choose features i expect to matter to predict circular transfers. this would have issues with collinearity
+
+2nd approach: put all features into regularized or random forest \> model selection
+
+how to approach this
+
+1)  drop all irrelvant cols (all past first stint)\
+    \
+    Feature engineering -- flagging whether theres (dis)agreement within certain columns (ex; violent crime, yes/no) whether this contrinbutes to ; binary variable -- true false\
+    Collinearity isn't that big of a deal, use a ridge model with less stringency\
+    High level strategies -- select small predictors that may predict circular transfers based on substantive expertise\
+    Other option, model selection - throw everything into some model (random forest, ridge regression, etc.) and see what comes out\
+    Get rid of obvious duplicates
+
+MODELING CHOICE: Need to make sure that these new variables aren't collinear with the variables they were created with – specifically due to the fact that that they will inherit the missingness patterns from the original variables.
+
+MODELING CHOICE: Or does it even matter at all? "for a prediction task, collinearity and VIF matter much less than they do for inference. Collinear predictors don't hurt AUC much. A penalized logistic regression (glmnet) handles them automatically. You could cut most of Step 2.6 and still be fine."
+
+```{r}
+# create new variable: if they saw a judge before transfer
+
+detention_stays_cleaned <- detention_stays_cleaned |> mutate(
+  already_seen_a_judge = if_else(final_order_date < book_in_date_time_last, TRUE, FALSE), 
+  # final order date = when they see a judge 
+  # book_in_date_time_last = the date of their LAST transfer
+  # QUESTION: is this logically sound? 
+  ever_sees_a_judge = if_else(is.na(final_order_date), FALSE, TRUE) ) 
+# interesting to see if there is a relevant number of people who saw a judge later, because maybe they transferred in order to see the judge. but this should be a internal exploratory analysis -- we can't publish this because this is chronologically invalid
+
+# count number of days before a transfer that they saw a judge & remove rows where they see a judge after
+
+detention_stays_cleaned <- detention_stays_cleaned |> 
+  mutate(
+    number_of_days_before_transfer_they_saw_A_judge = 
+      final_order_date - book_in_date_time_last,
+    number_of_days_before_transfer_they_saw_A_judge = 
+      if_else(book_in_date_time_last < final_order_date, NA,
+              number_of_days_before_transfer_they_saw_A_judge) )
+
+# similar to stay_length_days but the length of a stay before a transfer
+
+#stay_length_before_transfer <- transfer_date - stay_book_in_date_time
+detention_stays_cleaned <- detention_stays_cleaned |> 
+  mutate(
+    stay_length_before_transfer = book_in_date_time_last - book_in_date_time_first
+    )
+```
+
+Take a look at what we did
+
+# Step 5: RUN A ML ALGORITHM
+
+with circular_transferred as the outcome variable note: this code is copied over from assignment3B.R
+
+1.  Penalized logistic regression (`glmnet`): variable selection as suggested by Ravi, and copes with correlated predictors.
+2.  A tree model (random forest or gradient boosting)
+3.  Multilevel model by facility
+
+# STEP 6: EVALUATE THE ML ALGORITHM
+
+ROC curve? recall-at-k plot? calibration plot?
+
+copied from assignment_3_questionB4.R
+
+```{r}
+# use a threshold of 0.5 and see how many are correct
+
+test_preds <- ifelse(test_probs >= 0.5, 1, 0)
+
+# recall-at-k% plot
+
+# sweep over all possible thresholds. for each given threshold:
+
+# - the x value represents the proportion of observations with estimated probability above the threshold
+
+# - the y-value represents the corresponding recall.
+
+data_recall_at_k <- data.frame( id = 1:nrow(test_y), pred_prob =
+test_probs, actual_y = test_y )
+
+# Sort data by prediction descending
+
+data_sorted <- data_recall_at_k |> arrange(desc(pred_prob))
+
+# Compute cumulative recall at every index position
+
+data_sorted <- data_sorted |> mutate( 
+  prob_circular_transfer = row_number()/n(),
+  # rank / total 
+  recall_at_k = cumsum(actual_y == 1) / sum(actual_y == 1) )
+
+# View recall up to the 10th item
+
+head(data_sorted[, c("prob_circular_transfer", "actual_y", "recall_at_k")], 10)
+
+ggplot(data = data_sorted) + 
+  geom_point(aes(x = prob_force, 
+                 y =
+recall_at_k), size = 0.25) + 
+  labs(title = "Recall-at-k% plot", 
+       subtitle= "ICE deportation data looking at circular transfers", 
+       y = "Percent of circular transfers", 
+       x = "Percent of observations") +
+  coord_cartesian(xlim = c(0,1), ylim = c(0,1)) + theme_minimal()
+
+# Note: sweeping over all thresholds is equivalent in practice to:
+
+# 1) ranking stops in descending order by estimated probability
+
+data_sorted$rank <- 1:nrow(data_sorted) 
+# 2) for each stop 
+# - compute the proportion of stops that have greater or equal estimated probability
+# - compute proportion of all positive cases contained in that subset.
+
+# STEP 6: Generate a calibration plot (like we covered in class)
+
+# round the model predictions to the nearest percentage point.
+
+data_calibration <- 
+  data.frame( 
+    id = 1:nrow(test_y), 
+    pred_prob = test_probs, actual_y = test_y) |> 
+  mutate( 
+    bin = round(pred_prob,2)) |> 
+  group_by(bin) |> 
+  summarize( 
+    mean_pred = mean(pred_prob), 
+    mean_actual = mean(actual_y), 
+    count_per_bin = n() 
+    ) |> 
+  ungroup()
+
+# For each resulting bin of rounded predictions,
+
+# - plot the average model prediction on the x-axis
+
+# - plot the empirical frequency of positive outcomes on the y-axis
+
+# points closer to the diagonal correspond to better calibration; make sure to plot the 45 degree line as well.
+
+# each point's size represents the total number of events in that bin (to see the distribution of model predictions)
+
+ggplot(data = data_calibration, 
+       aes(x = mean_pred, y = mean_actual, 
+           group = bin)) + 
+  geom_point(aes(size = count_per_bin), alpha = .5, 
+             color = "black") + 
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed") + 
+  labs(title = "Calibration plot", 
+       subtitle= "ICE deportation data looking at circular transfers", 
+       y = "Empirical probability", 
+       x = "Model estimated probability") +
+  scale_x_continuous(limits = c(0,1), transform = "sqrt") + 
+  scale_y_continuous(limits = c(0,1), transform = "sqrt") + theme_minimal()
+```
+
+Interpretations for these plots: - The recall-at-k plot shows that the recall is pretty consistent at all levels of the variables’ percentages, though there is a slight bowing in the middle upwards, indicating that percent of stops increases faster than the percent of force used.
+
+- The calibration plot shows that the model estimated probability somewhat follows the empirical probability of the data, though it bends around the empirical probability=.25 mark, where it returns higher estimated probabilities (between .25-.5) than the empirical probability (stuck at .25). Unlike the calibration plot we looked at in class, this calibration plot has more uniformly sized bin sizes, and they are more consistently grouped around a single area (0.15-0.5) than the one in class, which had a second grouping towards the higher probabilities. Please note that my probabilities are out of 1.0 rather than out of 100%
