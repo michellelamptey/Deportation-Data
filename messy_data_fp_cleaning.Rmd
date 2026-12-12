@@ -1,7 +1,7 @@
 ---
 title: "Messy Data - Group Project Data Cleaning"
 output: pdf_document
-date: "2026-12-2"
+date: "2026-12-12"
 ---
 
 ```{r setup, include=FALSE}
@@ -18,7 +18,7 @@ This document is only for data cleaning and pre-processing the datasets for gene
 
 - remove duplicate rows and rows outside the project's time window
 
-- removeredundant columns (constant, identical, or the same information in two forms)
+- remove redundant columns (constant, identical, or the same information in two forms)
 
 - clean up variable types, codes and categories
 
@@ -60,7 +60,9 @@ library(lubridate)
 ## Upload Dataset 1: detention_stays
 
 ```{r}
-detention_stays <- readxl::read_xlsx( path = '/[Users/darialocher/Library/CloudStorage/GoogleDrive-darlocher@gmail.com](mailto:Users/darialocher/Library/CloudStorage/GoogleDrive-darlocher@gmail.com){.email}/.shortcut-targets-by-id/1p4eptok6uc56oAHLiLBQvD-cMEY7fuMn/Fall 2026/Messy Data & Machine Learning/Messy Data Final Project - Fall 2026/Data/detention-stays-latest.xlsx', sheet = 1, range = "A1:BY80000", col_names = TRUE, col_types = c("skip", "numeric", "text", "numeric", "numeric", "numeric", "text", "text", "text", "numeric", "text", "date", "text", "date", "text", "text", "text", "text", "date", "text", "text", "text", "numeric", "text", "text", "text", "date", "date", "text", "text", "skip", "numeric", "numeric", "numeric", "logical", "text", "text", "text", "text", "text", "numeric", "text", "skip", "date", "date", "text", "skip", "date", "date", "text", "skip", "date", "date", "text", "text", "text", "text", "skip", "text", "text", "numeric", "text", "text", "text", "text", "skip", "text", "text", "skip", "text", "text", "text", "text", "skip", "text", "text", "numeric"), guess_max = 1000)
+# detention_stays <- readxl::read_xlsx( path = '/[Users/darialocher/Library/CloudStorage/GoogleDrive-darlocher@gmail.com](mailto:Users/darialocher/Library/CloudStorage/GoogleDrive-darlocher@gmail.com){.email}/.shortcut-targets-by-id/1p4eptok6uc56oAHLiLBQvD-cMEY7fuMn/Fall 2026/Messy Data & Machine Learning/Messy Data Final Project - Fall 2026/Data/detention-stays-latest.xlsx', sheet = 1, range = "A1:BY80000", col_names = TRUE, col_types = c("skip", "numeric", "text", "numeric", "numeric", "numeric", "text", "text", "text", "numeric", "text", "date", "text", "date", "text", "text", "text", "text", "date", "text", "text", "text", "numeric", "text", "text", "text", "date", "date", "text", "text", "skip", "numeric", "numeric", "numeric", "logical", "text", "text", "text", "text", "text", "numeric", "text", "skip", "date", "date", "text", "skip", "date", "date", "text", "skip", "date", "date", "text", "text", "text", "text", "skip", "text", "text", "numeric", "text", "text", "text", "text", "skip", "text", "text", "skip", "text", "text", "text", "text", "skip", "text", "text", "numeric"), guess_max = 1000)
+
+detention_stays <- read_csv('Data/detention-stays-latest_02.csv')
 
 dplyr::glimpse(detention_stays)
 
@@ -70,13 +72,13 @@ detention_stays |> skimr::skim_without_charts()
 ## Upload Dataset 2: detention_stints
 
 ```{r}
-detention_stints <- readxl::read_xlsx( path =
-'/[Users/darialocher/Library/CloudStorage/GoogleDrive-darlocher@gmail.com](mailto:Users/darialocher/Library/CloudStorage/GoogleDrive-darlocher@gmail.com){.email}/.shortcut-targets-by-id/1p4eptok6uc56oAHLiLBQvD-cMEY7fuMn/Fall 2026/Messy Data & Machine Learning/Messy Data Final Project - Fall 2026/Data/detention-stints-latest.xlsx', sheet = 1, range = "A1:BG80000", col_names = TRUE, col_types = c("numeric", "numeric", "numeric", "text", "date", "text", "text", "numeric", "text", "date", "text", "date", "text", "text", "text", "date", "text", "text", "text", "text", "date", "text", "text", "text", "numeric", "text", "text", "text", "date", "date", "text", "text", "skip", "skip", "numeric", "numeric", "skip", "skip", "skip", "skip", "numeric", "numeric", "logical", "text", "text", "text", "numeric", "text", "logical", "logical", "logical", "text", "text", "text", "text", "numeric", "text", "text", "numeric"), # for some reason it sees 77 columns even though there are only 59 so i skipped the last 18 
-guess_max = 1000)
-
-dplyr::glimpse(detention_stints)
-
-detention_stints |> skimr::skim_without_charts()
+# detention_stints <- readxl::read_xlsx( path =
+# '/[Users/darialocher/Library/CloudStorage/GoogleDrive-darlocher@gmail.com](mailto:Users/darialocher/Library/CloudStorage/GoogleDrive-darlocher@gmail.com){.email}/.shortcut-targets-by-id/1p4eptok6uc56oAHLiLBQvD-cMEY7fuMn/Fall 2026/Messy Data & Machine Learning/Messy Data Final Project - Fall 2026/Data/detention-stints-latest.xlsx', sheet = 1, range = "A1:BG80000", col_names = TRUE, col_types = c("numeric", "numeric", "numeric", "text", "date", "text", "text", "numeric", "text", "date", "text", "date", "text", "text", "text", "date", "text", "text", "text", "text", "date", "text", "text", "text", "numeric", "text", "text", "text", "date", "date", "text", "text", "skip", "skip", "numeric", "numeric", "skip", "skip", "skip", "skip", "numeric", "numeric", "logical", "text", "text", "text", "numeric", "text", "logical", "logical", "logical", "text", "text", "text", "text", "numeric", "text", "text", "numeric"), 
+# guess_max = 1000)
+# 
+# dplyr::glimpse(detention_stints)
+# 
+# detention_stints |> skimr::skim_without_charts()
 ```
 
 **note**: "There were 50 or more warnings (use warnings() to see the first 50)" because the data in the excel document wasn't coded with the right data type
@@ -100,8 +102,6 @@ stints <- slice_sample(detention_stints, n = 5000)
 This is before cleanup so we can filter out irrelevant rows immediately
 
 ```{r}
-
-detention_facility_codes_all
 
 head(detention_stays$detention_facility_codes_all)
 
@@ -184,7 +184,7 @@ stays <- stays |>
 Remove all rows that the researchers believe are likely duplicates (duplicate_drop_row, duplicate_likely, duplicate_likely_sameday)
 
 ```{r}
-stays <- stays |>
+stints <- stints |>
   # NOT THESE DUPS - ONLY ON STINTS DATASET 
   filter(duplicate_drop_row != TRUE) |> 
   filter(duplicate_likely != TRUE) |> 
@@ -211,14 +211,15 @@ What is not dropped here:
 **Note**: using any_of to deal with the few variables that aren't in both datasets, so we can use the same data cleaning code when working with the detention_stays and detention_stints datasets.
 
 ```{r}
-detention_stays_cleaned <- detention_stays_cleaned |> 
-  select(any_of(
+detention_stays <- detention_stays |> 
+  #select(any_of(!c(
   
   # id / data cleaning columns
   # ONLY ON STINTS
-  -duplicate_drop_row,
-  -duplicate_likely, 
-  -duplicate_likely_sameday,
+  #duplicate_drop_row,
+  #duplicate_likely, 
+  #duplicate_likely_sameday) |>
+  select(
   
   # stats columns
   !contains("core_based")
@@ -236,12 +237,12 @@ detention_stays_cleaned <- detention_stays_cleaned |>
   # -core_based_statistical_area_type_last,
   # -core_based_statistical_area_type_longest
   )
-)
+
 ```
 
 ## Step 3.2 Diagnostics
 
-First, have to identify delete collinear variables
+First, have to identify variables that do not add any new information that another column doesn't already have (one-direction dependencies)
 
 - federal_court_CIRCUIT_of_confinement & federal_court_DISTRICT_of_confinement
 
@@ -253,7 +254,7 @@ First, have to identify delete collinear variables
 
 # compare first vs. last
 # federal_court_circuit_of_confinement_last & federal_court_district_of_confinement_last
-sum(is.na(detention_stays$federal_court_circuit_of_confinement_last) & !is.na(detention_stays$federal_court_circuit_of_confinement_first)) # 296
+sum(is.na(detention_stays$federal_court_circuit_of_confinement_last) & !is.na(detention_stays$federal_court_circuit_of_confinement_first)) / nrow(detention_stays) # 296
 sum(!is.na(detention_stays$federal_court_circuit_of_confinement_last) & is.na(detention_stays$federal_court_circuit_of_confinement_first)) # 1713
 sum(is.na(detention_stays$federal_court_circuit_of_confinement_last) & is.na(detention_stays$federal_court_circuit_of_confinement_first)) # 1421
 # maybe last-value carried forward imputation would be good here?
@@ -403,7 +404,7 @@ stays <- stays |> select(-any_of(cols_to_drop))
 
 Note: `stay_book_in_date_time` stays in the data because the time window and every analysis's train/test split depend on it.
 
-# STEP 4: Clean up variables 
+# STEP 4: Clean up variables
 
 ## Step 4.1 Clean up impossible values
 
