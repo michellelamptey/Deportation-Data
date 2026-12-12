@@ -62,7 +62,10 @@ library(lubridate)
 ```{r}
 # detention_stays <- readxl::read_xlsx( path = '/[Users/darialocher/Library/CloudStorage/GoogleDrive-darlocher@gmail.com](mailto:Users/darialocher/Library/CloudStorage/GoogleDrive-darlocher@gmail.com){.email}/.shortcut-targets-by-id/1p4eptok6uc56oAHLiLBQvD-cMEY7fuMn/Fall 2026/Messy Data & Machine Learning/Messy Data Final Project - Fall 2026/Data/detention-stays-latest.xlsx', sheet = 1, range = "A1:BY80000", col_names = TRUE, col_types = c("skip", "numeric", "text", "numeric", "numeric", "numeric", "text", "text", "text", "numeric", "text", "date", "text", "date", "text", "text", "text", "text", "date", "text", "text", "text", "numeric", "text", "text", "text", "date", "date", "text", "text", "skip", "numeric", "numeric", "numeric", "logical", "text", "text", "text", "text", "text", "numeric", "text", "skip", "date", "date", "text", "skip", "date", "date", "text", "skip", "date", "date", "text", "text", "text", "text", "skip", "text", "text", "numeric", "text", "text", "text", "text", "skip", "text", "text", "skip", "text", "text", "text", "text", "skip", "text", "text", "numeric"), guess_max = 1000)
 
-detention_stays <- read_csv('Data/detention-stays-latest_02.csv')
+df1 <- read_csv('Data/detention-stays-latest_01.csv')
+df2 <- read_csv('Data/detention-stays-latest_02.csv')
+
+detention_stays <- rbind(df1, df2)
 
 dplyr::glimpse(detention_stays)
 
