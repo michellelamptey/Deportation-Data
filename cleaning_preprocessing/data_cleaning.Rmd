@@ -1,0 +1,982 @@
+---
+title: "Messy Data - Group Project Data Cleaning"
+output:
+  pdf_document:
+    latex_engine: xelatex   # handles the arrows and other non-ASCII characters
+date: "2026-12-12"
+editor_options:
+  chunk_output_type: console
+params:
+  dev_mode: true   # FALSE for the final run (run_all.R sets this)
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Data Cleaning: stays and stints
+
+**Datasets:** detention_stays, detention_stints
+
+note: stint is a single stint at a single facility; stay is the full detention in ice custody from initial book-in to final deportation
+
+This document is only for data cleaning and pre-processing the datasets for general use:
+
+- remove duplicate rows and rows outside the project's time window
+- remove redundant columns (constant, identical, or the same information in two forms)
+- clean up variable types, codes and categories
+- document missingness
+
+All processing and feature engineering related to specific questions — including predicting circular transfers from demographic information (binary logistic regression) and predicting circular transfers from facility dummy variables (binary logistic regression as well?) will happen on a separate document (`circular_transfers_processing.Rmd`). This includes:
+
+- building the outcome
+- dropping variables that come after the prediction point (data leakage)
+- dropping highly correlated variables via automated variable selection
+- choosing a level of geographic detail
+- feature engineering (incl. date parts, facility dummies, history-based rates)
+- missing imputation fit on the training data only
+
+## Decision log
+
+| Decision | Choice |
+|----------------------|-------------------------------------------------|
+| Time window | Book-ins on or after 2022-10-01 (long window), until the 30-day recent-stays cutoff. Stays on or after 2025-01-20 (Trump's second inauguration) are flagged `in_short_window`; the processing document is run once per window and compares them |
+| Stint duplicates | Drop rows flagged duplicate_drop_row, duplicate_likely, duplicate_likely_sameday |
+| Redundancy | Drop only constant, identical, and two-way (code ↔ label) columns. All diagnostics are computed on the long window |
+| Hierarchies (district → circuit, county → CBSA) | Keep all levels here; each analysis picks one |
+| Protected columns | IDs, dates and every column the history-rate SQL needs are never dropped (`keep_always`) |
+| Age | Keep age_at_stay_book_in_approximate only (stays) / age_at_stint_book_in_approximate only (stints), if the three age measures agree |
+| Structural missingness | Recode to an explicit level ("No conviction", ...), not imputed |
+| NA strings | "", "NA", "N/A", "Unknown", "MISSING", "-" are read as missing |
+| Missingness | Columns with \> 50% missing are flagged in the missingness table; no columns are dropped for missingness |
+| Imputation | Not done here; done inside each analysis after the train/test split |
+| Outcome definition | Built in the processing document from the cleaned stints. Hold rooms / hubs: a prespecified rule decides (if \< 5% of stays change, hubs count as transfers) |
+| Simplifying factors | The charge/MSC collapsing rules (UCR definition) |
+
+# STEP 1: Load libraries & upload data
+
+## Load packages
+
+```{r}
+# load packages
+library(tidyverse) # incl lubridate
+library(skimr) # glimpse
+library(rlang) # for hashing
+library(car) # vif
+library(mice) # md.pattern
+library(mi) # missing_data.frame
+library(kableExtra)
+```
+
+## Set params
+
+```{r params}
+dev_mode            <- params$dev_mode   # FALSE for the final run
+dev_n_stays         <- 5000
+window_start        <- ymd("2022-10-01") # long window (his calendar start)
+short_window_start  <- ymd("2025-01-20") # short window (Trump's second inauguration)
+recent_cutoff_days  <- 30
+min_avg_group       <- 5           # for determines()
+fd_sample_n         <- 20000       # rows used to search for dependencies; any finds are re-checked on the full data
+lin_max_na          <- 0.20        # linear check only uses numeric columns with at most this share missing
+vif_min_observed    <- 0.70        # VIF block only uses columns that are at least 70% observed
+age_agree_threshold <- 0.95        # min share agreeing before dropping 2 of the 3 age columns
+max_other_share     <- 0.05        # warn if more than this lands in "Other" after collapsing
+flag_na_threshold   <- 0.50        # flag in the missingness table only, no drop
+data_dir            <- "Data"
+na_strings          <- c("", "NA", "N/A", "Unknown", "MISSING", "-")
+keep_always         <- c("stay_book_in_date_time", "detention_facility_codes_all",
+                         "stay_ID", "unique_identifier", "stint_ID", "in_short_window",
+                         # columns the history-rate SQL in the processing document reads
+                         "detention_facility_code", "detention_facility_code_first",
+                         "book_in_date_time", "book_out_date_time", "stay_book_out_date_time",
+                         "detention_release_reason", "stay_release_reason", "stay_release_reason_simple",
+                         "n_stints", "duplicate_drop_row",
+                         "file_original", "sheet_original", "row_original")
+# never turned into factors
+keep_as_character   <- c("stay_ID", "unique_identifier", "stint_ID", "detention_facility_codes_all",
+                         "file_original", "sheet_original")
+set.seed(2026)
+```
+
+## Upload Datasets: stays, stints
+
+```{r}
+stay_files  <- list.files(data_dir, "detention-stays-latest[-_]\\d+\\.csv",  full.names = TRUE)
+stint_files <- list.files(data_dir, "detention-stints-latest[-_]\\d+\\.csv", full.names = TRUE)
+stopifnot(length(stay_files) > 0, length(stint_files) > 0)
+stay_files; stint_files
+
+detention_stays <-
+  read_csv(stay_files, guess_max = 1e6, na = na_strings, show_col_types = FALSE) |>
+  # date-times stored as text ("2025-02-01 10:57:00 UTC") parsed explicitly
+  mutate(across(contains("date_time"), \(x) if (is.character(x)) ymd_hms(x) else x))
+
+detention_stints <-
+  read_csv(stint_files, guess_max = 1e6, na = na_strings, show_col_types = FALSE) |>
+  mutate(across(contains("date_time"), \(x) if (is.character(x)) ymd_hms(x) else x))
+
+# working copies
+stays  <- detention_stays
+stints <- detention_stints
+
+# row count log
+row_log <- tibble()
+log_rows <- function(step) {
+  row_log <<- bind_rows(row_log, tibble(step, n_stays = nrow(stays), n_stints = nrow(stints)))
+}
+log_rows("loaded")
+
+# take a look at what we've just loaded
+dplyr::glimpse(detention_stays)
+detention_stays |> skimr::skim_without_charts()
+
+dplyr::glimpse(detention_stints)
+detention_stints |> skimr::skim_without_charts()
+```
+
+# STEP 2: Exploratory Analysis & Diagnostics
+
+## Step 2.1 Remove irrelevant dates (too old or too recent)
+
+The long window is applied here; the short window is a flag that the processing document filters on.
+
+```{r}
+stopifnot(n_distinct(detention_stays$stay_ID) == nrow(detention_stays))
+
+# the end of the extract
+most_recent_date <- max(as_date(detention_stays$stay_book_in_date_time), na.rm = TRUE)
+most_recent_date
+
+stays <- stays |>
+  # Remove data from before the long window
+  filter(as_date(stay_book_in_date_time) >= window_start) |>
+  # Remove recent stays that haven't had the chance yet to become circular / have other details come to fruition
+  mutate(recent_detainee =
+           most_recent_date - recent_cutoff_days < as_date(stay_book_in_date_time)
+         ) |>
+  filter(!recent_detainee) |>
+  select(-recent_detainee) |>
+  # the short window: stays from Trump's second inauguration on
+  mutate(in_short_window = as_date(stay_book_in_date_time) >= short_window_start)
+
+# Apply the window to stints too, with a semi_join to the kept stays
+stints <- semi_join(stints, stays, by = "stay_ID")
+
+log_rows("time window (long)")
+count(stays, in_short_window)
+```
+
+## Step 2.2 Remove duplicate rows
+
+Remove all rows that the researchers believe are likely duplicates (duplicate_drop_row, duplicate_likely, duplicate_likely_sameday)
+
+```{r}
+stints |> count(duplicate_drop_row, duplicate_likely, duplicate_likely_sameday)
+
+stints <- stints |>
+  filter(!if_any(c(
+    duplicate_drop_row,
+    duplicate_likely,
+    duplicate_likely_sameday),
+    \(x) coalesce(x, FALSE)))
+# NOTE: These duplicate flags only exist in the detention stints dataset, NOT detention stays
+
+log_rows("dedupe stints")
+```
+
+## Step 2.3 Stays ↔ stints checks
+
+The same checks the history-rate SQL in the processing document runs (taken from `load_data.R`), printed here so the two datasets can be shown to cover the same information. Each row is the number of stays that fail the check.
+
+```{r stays-stints-checks}
+stint_summary <- stints |>
+  group_by(stay_ID) |>
+  summarise(n_retained  = n(),
+            n_persons   = n_distinct(unique_identifier),
+            person      = first(unique_identifier),
+            n_starts    = n_distinct(stay_book_in_date_time),
+            stay_start  = first(stay_book_in_date_time),
+            missing_book_in_or_code = sum(is.na(book_in_date_time) | is.na(detention_facility_code)),
+            .groups = "drop")
+
+reconcile <- stays |>
+  select(stay_ID, n_stints, unique_identifier, stay_book_in_date_time) |>
+  full_join(stint_summary, by = "stay_ID")
+
+stays_stints_check <- tibble(
+  check = c("stay keys repeated",
+            "stay has no stints",
+            "stints whose stay is not in stays",
+            "retained stints != n_stints",
+            "more than one person in a stay",
+            "stints disagree on stay start",
+            "person differs between stays and stints",
+            "stay start differs between stays and stints",
+            "stints with no book-in or facility code"),
+  n_failing = c(sum(duplicated(stays$stay_ID)),
+                sum(is.na(reconcile$n_retained)),
+                sum(is.na(reconcile$n_stints) & !is.na(reconcile$n_retained)),
+                sum(reconcile$n_retained != reconcile$n_stints, na.rm = TRUE),
+                sum(reconcile$n_persons > 1, na.rm = TRUE),
+                sum(reconcile$n_starts > 1, na.rm = TRUE),
+                sum(reconcile$person != reconcile$unique_identifier, na.rm = TRUE),
+                sum(reconcile$stay_start != reconcile$stay_book_in_date_time, na.rm = TRUE),
+                sum(reconcile$missing_book_in_or_code, na.rm = TRUE)))
+stays_stints_check
+
+if (any(stays_stints_check$n_failing > 0)) warning("Stays and stints do not fully reconcile; the history-rate SQL in the processing document will stop on this")
+```
+
+## Step 2.4 Create the working copy
+
+During development, run everything on a random sample so the code is fast
+
+```{r}
+# Filter first, then sample. The filters are cheap, and this way the dev sample comes from the same population as the final run.
+# Sample stays by ID, then keep the stints belonging to those stays.
+if (dev_mode) {
+  keep_ids <- sample(unique(stays$stay_ID), min(dev_n_stays, nrow(stays)))
+  stays  <- filter(stays,  stay_ID %in% keep_ids)
+  stints <- semi_join(stints, stays, by = "stay_ID")
+  log_rows("dev sample")
+}
+```
+
+## Step 2.5 Set impossible values to NA
+
+- deal with impossible values (that seem like data entry errors)
+- incorrectly coded missing values
+
+```{r}
+# check that there are no outstanding missing vals
+# DOUBLE CHECK that this isn't recoding something real (e.g. "None" for "no conviction").
+stays |>
+  select(where(is.character)) |>
+  pivot_longer(everything(), values_drop_na = TRUE) |>
+  filter(str_detect(value, regex("^(unknown|missing|none|n/?a|0|-)$", ignore_case = TRUE))) |>
+  count(name, value, sort = TRUE)
+
+# weird values set to NA: age outside 0–100, negative bond amounts, book-out before book-in.
+stays <- stays |> mutate(
+  age_at_stay_book_in_approximate = if_else(
+    between(age_at_stay_book_in_approximate, 0, 100),
+    age_at_stay_book_in_approximate, NA),
+
+  across(any_of(c("initial_bond_set_amount", "bond_posted_amount")),
+         \(x) if_else(x < 0, NA, x)),
+
+  stay_book_out_date_time = if_else(
+    stay_book_out_date_time < stay_book_in_date_time,
+    NA, stay_book_out_date_time))
+
+stints <- stints |> mutate(
+  age_at_stay_book_in_approximate = if_else(
+    between(age_at_stay_book_in_approximate, 0, 100),
+    age_at_stay_book_in_approximate, NA),
+
+  across(any_of(c("initial_bond_set_amount", "bond_posted_amount")),
+         \(x) if_else(x < 0, NA, x)),
+
+  stay_book_out_date_time = if_else(
+    stay_book_out_date_time < stay_book_in_date_time,
+    NA, stay_book_out_date_time))
+```
+
+## Step 2.6 Diagnostics
+
+First, have to identify variables that do not add any new information that another column doesn't already have (one-direction dependencies)
+
+- federal_court_CIRCUIT_of_confinement & federal_court_DISTRICT_of_confinement
+- court/district first, longest, last
+
+```{r diagnostics}
+# Multi-column checks (A + B -> C & exact linear combinations)
+# helper functions used inside find_redundant()
+
+# Build one id per (A, B) combo, then check that each id has only one value of C.
+pair_determines <- function(df, a, b, targets, min_avg_group) {
+  ab_ok <- !is.na(df[[a]]) & !is.na(df[[b]])
+  key   <- vctrs::vec_group_id(df[c(a, b)])
+  map_lgl(targets, \(target) {
+    ok     <- ab_ok & !is.na(df[[target]])
+    n_keys <- vctrs::vec_unique_count(key[ok])
+    # near-unique combinations trivially "determine" everything
+    if (n_keys == 0 || sum(ok) / n_keys < min_avg_group) return(NA)
+    vctrs::vec_unique_count(data.frame(k = key[ok], v = df[[target]][ok])) == n_keys
+  })
+}
+
+find_combo_dependencies <- function(df, low_card, constant_cols, fd_all,
+                                    min_avg_group, sample_n) {
+  fd_df  <- if (nrow(df) > sample_n) slice_sample(df, n = sample_n) else df
+  cand   <- setdiff(low_card, constant_cols)
+  single <- paste(fd_all$a, fd_all$b)
+
+  # skip pairs where one column already determines the other (A + B is then just A)
+  pairs <- combn(cand, 2, simplify = FALSE) |>
+    discard(\(p) paste(p[1], p[2]) %in% single || paste(p[2], p[1]) %in% single)
+
+  hits <- map(pairs, \(p) {
+    # skip targets that A or B already determines on its own
+    targets <- setdiff(cand, p)
+    targets <- targets[!paste(p[1], targets) %in% single &
+                         !paste(p[2], targets) %in% single]
+    if (length(targets) == 0) return(NULL)
+    tibble(a = p[1], b = p[2], c = targets,
+           holds = pair_determines(fd_df, p[1], p[2], targets, min_avg_group))
+  }) |>
+    list_rbind()
+  if (nrow(hits) == 0) return(tibble(a = character(), b = character(), c = character()))
+  hits <- hits |>
+    filter(holds %in% TRUE) |>
+    select(a, b, c)
+
+  # re-check hits on the full data
+  if (nrow(hits) > 0 && nrow(fd_df) < nrow(df)) {
+    hits <- hits |>
+      filter(pmap_lgl(list(a, b, c), \(a, b, c)
+                      isTRUE(pair_determines(df, a, b, c, min_avg_group))))
+  }
+  hits
+}
+
+# Exact linear dependencies (date & logical converted to numeric) --> they make lm/glm functions return NA coefficients
+find_linear_dependencies <- function(df, max_na, sample_n) {
+  X <- df |>
+    (\(d) if (nrow(d) > sample_n) slice_sample(d, n = sample_n) else d)() |>
+    mutate(across(where(\(x) inherits(x, c("POSIXct", "Date", "difftime"))), as.numeric),
+           across(where(is.logical), as.numeric)) |>
+    select(where(is.numeric)) |>
+    select(where(\(x) mean(is.na(x)) <= max_na)) |>
+    drop_na()
+  X <- X[, map_lgl(X, \(x) sd(x) > 0), drop = FALSE]
+
+  empty <- tibble(dependent = character(), depends_on = character())
+  if (ncol(X) < 2 || nrow(X) <= ncol(X)) return(empty)
+
+  X <- scale(as.matrix(X))
+  q <- qr(X, tol = 1e-7)
+  if (q$rank == ncol(X)) return(empty)
+
+  indep <- colnames(X)[q$pivot[seq_len(q$rank)]]
+  dep   <- colnames(X)[q$pivot[(q$rank + 1):ncol(X)]]
+  map(dep, \(d) {
+    b <- lm.fit(X[, indep, drop = FALSE], X[, d])$coefficients
+    tibble(dependent = d, depends_on = paste(names(b)[abs(b) > 1e-6], collapse = " + "))
+  }) |>
+    list_rbind()
+}
+
+# all diagnostics in a single function. Run on stints and stays separately because a column that's constant in stays isn't necessarily constant in stints.
+find_redundant <- function(df) {
+
+  cols <- names(df)
+
+  # Column profile: type, share missing, number of distinct values
+  col_profile <- tibble(
+    col      = cols,
+    type     = map_chr(df, \(x) class(x)[1]),
+    pct_na   = map_dbl(df, \(x) mean(is.na(x))),
+    n_unique = map_int(df, \(x) n_distinct(x, na.rm = TRUE))
+  ) |>
+    arrange(n_unique, desc(pct_na))
+
+  constant_cols <- col_profile |> filter(n_unique <= 1) |> pull(col)
+
+  # Identical columns (all values identical, NAs included)
+  identical_pairs <- expand_grid(a = cols, b = cols) |>
+    filter(a < b) |>
+    filter(map2_lgl(a, b, \(x, y) identical(df[[x]], df[[y]])))
+
+  # One-way dependencies
+  determines <- function(df, a, b, min_avg_group = 5) {
+    d <- df |> filter(!is.na(.data[[a]]), !is.na(.data[[b]]))
+    # min_avg_group stops ID/date-time columns from "determining" everything just because each group has one row.
+    if (nrow(d) == 0 || nrow(d) / n_distinct(d[[a]]) < min_avg_group) return(NA)
+    d |>
+      group_by(.data[[a]]) |>
+      summarise(k = n_distinct(.data[[b]]), .groups = "drop") |>
+      pull(k) |>
+      max() == 1
+  }
+
+  low_card <- col_profile |>
+    filter(n_unique > 1, n_unique < 0.5 * nrow(df)) |>
+    pull(col)
+
+  # search on a sample first then re-check finds on the full data
+  fd_df <- if (nrow(df) > fd_sample_n) slice_sample(df, n = fd_sample_n) else df
+  fd_all <- expand_grid(a = low_card, b = setdiff(low_card, constant_cols)) |>
+    filter(a != b) |>
+    mutate(a_determines_b = map2_lgl(a, b, \(x, y) determines(fd_df, x, y, min_avg_group))) |>
+    filter(a_determines_b %in% TRUE)
+  if (nrow(fd_df) < nrow(df)) {
+    fd_all <- fd_all |> filter(map2_lgl(a, b, \(x, y) isTRUE(determines(df, x, y, min_avg_group))))
+  }
+  fd_all <- fd_all |> select(a, b)
+
+  fd <- fd_all |>
+    mutate(two_way = paste(b, a) %in% paste(a, b)) |>
+    filter(!two_way | a < b)             # list each two-way pair once
+
+  # identical pairs: drop b, unless b must be kept, then drop a
+  ident_drop <- with(identical_pairs, if_else(b %in% keep_always, a, b))
+
+  # two-way pairs in location columns: drop "code" column, otherwise b; only if no information is lost
+  two_way_drop <- fd |>
+    filter(two_way) |>
+    mutate(drop = if_else(str_detect(a, "code") & !str_detect(b, "code"), a, b),
+           keep = if_else(drop == a, b, a)) |>
+    filter(map2_lgl(keep, drop, \(k, d) !any(is.na(df[[k]]) & !is.na(df[[d]])))) |>
+    pull(drop)
+
+  list(profile = col_profile, constant_cols = constant_cols,
+       identical_pairs = identical_pairs, fd = fd,
+       fd_combo = find_combo_dependencies(df, low_card, constant_cols, fd_all, min_avg_group, fd_sample_n),
+       lin_deps = find_linear_dependencies(df, lin_max_na, fd_sample_n),
+       cols_to_drop = setdiff(unique(c(constant_cols, ident_drop, two_way_drop)), keep_always))
+}
+
+redundant_stays  <- find_redundant(stays)
+redundant_stints <- find_redundant(stints)
+
+redundant_stays$profile |> print(n = Inf)
+redundant_stays$identical_pairs
+
+# drop whichever column of the pair has a name matching "code"; otherwise drop b
+redundant_stays$fd |> filter(two_way)    # TRULY REDUNDANT: same information, keep one
+
+redundant_stays$fd |> filter(!two_way) |> print(n = Inf)   # hierarchies: keep all here, note them for the analyses
+
+nrow(redundant_stays$fd_combo) # A + B -> C: report (cleaning_report.rds)
+redundant_stays$fd_combo |> print(n = 30) # most are nearly-empty columns, where few rows have all three values
+redundant_stays$lin_deps # exact linear combinations
+
+redundant_stays$cols_to_drop
+redundant_stints$cols_to_drop
+```
+
+## Step 2.7 Character diagnostics
+
+```{r char-diagnostics}
+# identify how many unique values each character variable takes on to determine if any should *NOT* be coded as factors
+stays |> select(where(is.character)) |> summarise(across(everything(), n_distinct)) |> t()
+
+# notable character variables with a ton of factor levels are those related to crime (charge, release reason, conviction), and location (facilities, city, state, county, court district and circuit)
+
+# diagnose why there are so many levels:
+stays |> pull(final_charge) |> table() |> sort()
+
+stays |> pull(msc_charge) |> table() |> sort()
+sum(is.na(stays$msc_charge))
+sum(!is.na(stays$msc_charge))
+
+stays |> pull(stay_release_reason) |> table() |> sort()
+# collapse into fewer groups
+# order of recognition; order of humanitarian
+
+stays |> pull(most_serious_conviction_code) |> table() |> sort()
+# msc_charge is equivalent to most_serious_conviction_code
+# drop most_serious_conviction_code (done automatically by the two-way rule in Step 3)
+
+stays |> pull(case_category) |> table() |> sort()
+
+# LOCATION VARIABLES
+# location vars become dummy variables / lumped factors / multilevel groups in the processing document (a modeling choice)
+
+glimpse(stays)
+```
+
+## Step 2.8 VIF diagnostics
+
+Collinearity among all columns at once, on a sample. The outcome is random noise, so the model only measures how much the predictors overlap. Terms that are exact combinations of others (aliased) are removed automatically and listed, then VIF is computed on the rest.
+
+```{r vif-diagnostics}
+vif_sample <- if (nrow(stays) > fd_sample_n) slice_sample(stays, n = fd_sample_n) else stays
+
+# trying to find collinear variables
+sample_as_numeric <- vif_sample |>
+  select(-contains("date"), -contains("days"), -contains("facility"),
+         -any_of(c("stay_ID", "unique_identifier", "in_short_window"))) |>
+  # drop columns with a ton of missingness (before the NAs are replaced below, otherwise nothing counts as missing)
+  select(where(~ mean(!is.na(.x)) > vif_min_observed))
+
+# drop observations that are the only one with their value (bc contrasts can be applied only to factors with 2 or more levels)
+sample_no_na <- sample_as_numeric |>
+  mutate(across(where(is.logical), as.character)) |>
+  mutate(across(where(is.character), ~ replace_na(.x, "Missing"))) |>
+  mutate(across(where(is.numeric), ~ replace_na(.x, 0))) |>
+  mutate(across(where(is.character), as.factor))
+
+factor_cols <- names(Filter(is.factor, sample_no_na))
+
+# filter out rows containing rare (unique) values
+for (var_name in factor_cols) {
+  sample_no_na <- sample_no_na |>
+    group_by(.data[[var_name]]) |>
+    filter(n() >= 2) |>
+    ungroup()
+}
+# Clean up unused factor levels left behind
+sample_no_na <- droplevels(sample_no_na)
+
+# 1. Prepare data (keep numeric as numeric, categorical as factor)
+df_clean <- sample_no_na |>
+  mutate(across(where(is.character), as.factor))
+df_clean <- droplevels(df_clean)
+
+# 2. Fit a model with a dummy numeric outcome (this makes it so that collinearity only depends on predictors)
+df_clean$dummy_y <- rnorm(nrow(df_clean))
+
+sort(sapply(df_clean, function(x) length(unique(x))), decreasing = TRUE)
+
+colSums(is.na(df_clean))
+df_clean <- df_clean |>
+  # drop factors with 0 or 1 level
+  select(!where(\(x) is.factor(x) && nlevels(x) <= 1)) |>
+  mutate(across(any_of(c("birth_year", "n_stints")), \(x) as.numeric(as.character(x))))
+
+model <- lm(dummy_y ~ ., data = df_clean)
+colnames(df_clean)
+length(names(coef(model))[is.na(coef(model))])   # number of aliased dummy coefficients (over 1,000; the terms they belong to are listed below)
+
+# remove aliased terms automatically & repeatedly refit until none are left
+aliased_terms <- character()
+repeat {
+  na_coefs <- names(coef(model))[is.na(coef(model))]
+  if (length(na_coefs) == 0) break
+  mm <- model.matrix(model)
+  new_terms <- attr(terms(model), "term.labels")[attr(mm, "assign")[match(na_coefs, colnames(mm))]]
+  aliased_terms <- c(aliased_terms, unique(new_terms))
+  model <- lm(dummy_y ~ ., data = select(df_clean, -all_of(aliased_terms)))
+}
+aliased_terms   # exact combinations of other columns
+
+# 3. Calculate VIF
+vif_values <- vif(model)
+vif_table <- as_tibble(as.matrix(vif_values), rownames = "term")
+if (ncol(vif_table) == 2) names(vif_table)[2] <- "GVIF"   # all-numeric model: vif() returns a plain vector
+vif_table <- vif_table |> arrange(desc(GVIF))
+vif_table |> print(n = Inf)   # GVIF^(1/(2*Df)) > ~2.2 is a common flag
+```
+
+## Step 2.9 Age Diagnostics: three measures of the same quantity
+
+age_at_stay_book_in_approximate, age_at_stint_book_in_approximate and birth_year measure the same thing. They aren't exactly identical, so Step 2.6 doesn't catch them, but keeping all three only adds noise. Check how often they agree, using each person's own book-in year rather than a fixed year:
+
+```{r age-check}
+# If stay_vs_birth >= age_agree_threshold, coalesce and add age_at_stint… and birth_year to cols_to_drop. Otherwise drop nothing and warning().
+
+age_check <- stays |>
+  mutate(age_per_birth_year = year(stay_book_in_date_time) - birth_year) |>
+  summarise(
+    stay_vs_stint  = mean(age_at_stay_book_in_approximate == age_at_stint_book_in_approximate, na.rm = TRUE),
+    stay_vs_birth  = mean(abs(age_at_stay_book_in_approximate - age_per_birth_year) <= 1, na.rm = TRUE),
+    stint_vs_birth = mean(abs(age_at_stint_book_in_approximate - age_per_birth_year) <= 1, na.rm = TRUE),
+    pct_na_stay    = mean(is.na(age_at_stay_book_in_approximate)),
+    pct_na_birth   = mean(is.na(birth_year))
+  )
+age_check
+# note: age computed from birth year is consistently off by 1 whenever the birthday falls after the book-in date
+
+# logic: If they agree, keep `age_at_stay_book_in_approximate`: it's measured at the start of the stay, which is the unit of this dataset. If it is missing more often than `birth_year`, fill it from birth year first:
+
+age_ok <- age_check$stay_vs_birth >= age_agree_threshold
+if (!age_ok) warning("Age columns disagree; keeping all three")
+
+fill_age <- function(df, age_col, date_col) {
+  mutate(df, "{age_col}" := coalesce(.data[[age_col]], year(.data[[date_col]]) - birth_year))
+}
+stays  <- fill_age(stays,  "age_at_stay_book_in_approximate",  "stay_book_in_date_time")
+stints <- fill_age(stints, "age_at_stint_book_in_approximate", "book_in_date_time")
+
+age_drop_stays  <- if (age_ok) c("age_at_stint_book_in_approximate", "birth_year") else character()
+age_drop_stints <- if (age_ok) c("age_at_stay_book_in_approximate",  "birth_year") else character()
+```
+
+A more detailed look at how the three age measures disagree:
+
+```{r age-agreement-detail}
+# EXAMPLE: when age_stay != age_stint != birth_year
+# DIAGNOSIS THE DEPTH OF THE ISSUE:
+# age_at_stint_book_in_approximate 40
+# age_at_stay_book_in_approximate 25
+# birth_year 1986
+stays |> mutate(
+  age_per_birth_year = year(stay_book_in_date_time) - birth_year, # each stay's own book-in year
+  appox_age_vars_match = if_else(
+    age_at_stay_book_in_approximate == age_at_stint_book_in_approximate,
+    TRUE, FALSE),
+  birth_stay_vars_match = if_else(
+    age_at_stay_book_in_approximate == age_per_birth_year,
+    TRUE, FALSE),
+  birth_stint_vars_match = if_else(
+    age_per_birth_year == age_at_stint_book_in_approximate,
+    TRUE, FALSE),
+  all_three_age_vars_match = if_else(
+    age_at_stay_book_in_approximate == age_at_stint_book_in_approximate &
+      age_at_stay_book_in_approximate == age_per_birth_year,
+    TRUE, FALSE),
+  any_two_age_vars_match = if_else(
+    age_at_stay_book_in_approximate == age_at_stint_book_in_approximate |
+      age_at_stay_book_in_approximate == age_per_birth_year |
+      age_at_stint_book_in_approximate == age_per_birth_year,
+    TRUE, FALSE),
+  birth_stint_vars_difference =
+    age_per_birth_year - age_at_stint_book_in_approximate) |>
+  select(
+    age_at_stay_book_in_approximate,
+    age_at_stint_book_in_approximate,
+    age_per_birth_year,
+    birth_stint_vars_difference,
+    birth_stay_vars_match,
+    birth_stint_vars_match,
+    appox_age_vars_match,
+    any_two_age_vars_match,
+    all_three_age_vars_match
+  ) |> colMeans(na.rm = TRUE)
+# this shows how often the birth year matches (or is very close), which decides whether two of these variables can be dropped (Step 3)
+
+summary(stays)
+```
+
+# STEP 3: Basic Feature Selection
+
+## Step 3.1 Drop redundant columns
+
+This step only removes columns that carry no information beyond another column:
+
+- Constant columns (one value or all missing)
+- Identical columns (exact copies, e.g. stay_book_in_date_time and book_in_date_time_first)
+- Two-way dependencies: the same information in two forms, e.g. a code and its label (most_serious_conviction_code ↔ msc_charge)
+
+What is not dropped here:
+
+- Highly correlated variables; automated variable selection in each analysis takes care of them.
+- One-way dependencies (district → circuit, county → CBSA, facility → state) that are not redundant. They are the same place at different levels of detail. They are perfectly collinear if both go into one model, but which level to use is a modeling choice, so each analysis makes it.
+
+Note: using any_of to deal with the few variables that aren't in both datasets, so we can use the same data cleaning code when working with the stays and stints datasets.
+
+```{r drop-redundant}
+# the drop lists come from find_redundant() (Step 2.6) and the age rule (Step 2.9):
+# e.g. most_serious_conviction_code (two-way with msc_charge), age_at_stint_book_in_approximate and birth_year (same quantity as age_at_stay)
+
+stays  <- select(stays,  -any_of(c(redundant_stays$cols_to_drop,  age_drop_stays)))
+stints <- select(stints, -any_of(c(redundant_stints$cols_to_drop, age_drop_stints)))
+
+c(redundant_stays$cols_to_drop, age_drop_stays)
+c(redundant_stints$cols_to_drop, age_drop_stints)
+```
+
+Note: stay_book_in_date_time stays in the data because the time window and every analysis's train/test split depend on it.
+
+# STEP 4: Clean up variables
+
+## Step 4.1 Collapse char variables with too many levels
+
+- final_charge into charge_group
+- msc_charge into msc_group
+
+All the patterns now ignore case. (because the data has items in both, e.g. "\^Aggravated Felony", "AGGRAVATED FELONY" )
+
+```{r}
+stays |> count(final_charge, sort = TRUE)
+
+add_charge_group <- function(df) {
+  df |>
+    mutate(
+      charge_group = case_when(
+        is.na(final_charge) ~ "No charge recorded",
+        str_detect(final_charge, regex("PREVIOUSLY REMOVED", ignore_case = TRUE)) &
+          str_detect(final_charge, regex("AGGRAVATED FELONY", ignore_case = TRUE)) ~ "Prior removal + agg. felony",
+        str_detect(final_charge, regex("PREVIOUSLY (ORDERED )?REMOVED", ignore_case = TRUE)) ~ "Prior removal, no agg. felony",
+        str_detect(final_charge, regex("^AGGRAVATED FELONY", ignore_case = TRUE)) ~ "Aggravated felony",
+        str_detect(final_charge, regex("CONTROLLED SUBSTANCE|DRUG|MORAL TURPITUDE", ignore_case = TRUE)) ~ "Other criminal grounds",
+        final_charge %in% c("ALIEN PRESENT WITHOUT ADMISSION OR PAROLE - (PWAs)",
+                            "IMMIGRANT WITHOUT AN IMMIGRANT VISA") ~ "No admission / no visa",
+        final_charge %in% c("NONIMMIGRANT OVERSTAY",
+                            "FAILURE TO ATTEND REMOVAL PROCEEDING") ~ "Overstay / missed hearing",
+        .default = "Other"
+      ),
+      charge_group = fct_infreq(charge_group)   # largest group becomes the reference level
+    )
+}
+
+stays <- add_charge_group(stays)
+stays |> count(charge_group, sort = TRUE)
+# check what landed in "Other" and add rules for anything large
+stays |> filter(charge_group == "Other") |> count(final_charge, sort = TRUE)
+if (mean(stays$charge_group == "Other") > max_other_share) warning("Large 'Other' group in charge_group")
+```
+
+## Step 4.2 Collapse msc_charge
+
+fct_collapse() would warn about any listed charge that doesn't appear in the data, so add_msc_group() first keeps only the charges that are present.
+
+```{r}
+stays |> count(msc_charge, sort = TRUE)
+
+msc_groups <- list(
+  "Immigration" = c(
+    "Illegal Re-Entry (INA SEC.101(a)(43)(O), 8USC1326 only)",
+    "Illegal Entry (INA SEC.101(a)(43)(O), 8USC1325 only)",
+    "Smuggling Aliens", "False Citizenship",
+    "Immigration (Possess of Fraud. Immigration Docs)"),
+  "DUI / traffic" = c(
+    "Driving Under Influence Liquor", "Driving Under Influence Drugs",
+    "Traffic Offense", "Hit and Run"),
+  "Drug" = c(
+    "Amphetamine - Possession", "Amphetamine - Sell", "Cocaine - Possession",
+    "Cocaine - Sell", "Cocaine - Smuggle", "Heroin - Sell", "Heroin - Smuggle",
+    "Marijuana", "Marijuana - Possession", "Marijuana - Sell", "Marijuana - Smuggle",
+    "Synthetic Narcotic - Possession", "Synthetic Narcotic - Sell",
+    "Synthetic Narcotic - Smuggle", "Drug Possession", "Dangerous Drugs",
+    "Drug Trafficking"),
+  # UCR "violent crime": murder & non-negligent manslaughter, rape, robbery, aggravated assault
+  "Violent" = c(
+    "Aggravated Assault - Family-Strongarm",
+    "Aggravated Assault - Gun", "Aggravated Assault - Non-family-Weapon",
+    "Aggravated Assault - Weapon", "Robbery", "Robbery - Business-Gun",
+    "Robbery - Street-Strongarm", "Homicide", "Homicide-Willful Kill-Gun",
+    "Voluntary - Manslaughter"),
+  "Sex crimes" = c(
+    "Sex Assault", "Sex Offense", "Rape - Strongarm", "Rape - Remarks",
+    "Statutory Rape - No Force", "Sex Offense Against Child-Fondling",
+    "Lewd or Lascivious Acts with Minor",
+    "Enticement of Minor for Indecent Purposes - via Telecommunications",
+    "Sexual Exploitation of Minor - Prostitution",
+    "Sexual Exploitation of Minor - Sex Performance",
+    "Obscene Material", "Prostitution"),
+  "Property / fraud" = c(
+    "Burglary", "Larceny", "Vehicle Theft",
+    "Unauthorized Use of Vehicle (includes joy riding)",
+    "Possession Stolen Property", "Receive Stolen Property", "Trespassing",
+    "Fraud", "Fraud By Wire", "Fraud - False Statement",
+    "Forgery Of (identify in comments)"),
+  "Public order / weapons / other" = c(
+    "Weapon Offense", "Possession Of Weapon", "Carrying Prohibited Weapon",
+    "Firing Weapon", "Resisting Officer", "Obstruct Police",
+    "Flight To Avoid (prosecution, confinement, etc.)", "Failure To Appear",
+    "Violation of a Court Order", "Evidence - Destroying", "Disorderly Conduct",
+    "Public Order Crimes", "Liquor - Possession", "Smuggling",
+    "Cruelty Toward Wife", "Cruelty Toward Child", "Domestic Violence",
+    "Homicide-Negligent Manslaughter-Vehicle",   # negligent: not UCR violent crime
+    "Assault", "Simple Assault", "Battery",      # simple assault: not UCR violent crime
+    "Indecent Exposure")
+)
+
+add_msc_group <- function(df) {
+  # keep only the charges that appear in this dataset (avoids fct_collapse's "unknown levels" warning)
+  groups <- compact(map(msc_groups, \(x) intersect(x, unique(as.character(df$msc_charge)))))
+  df |>
+    mutate(
+      msc_group = msc_charge |>
+             as.character() |>
+             fct_collapse(!!!groups, other_level = "Other") |>
+             fct_na_value_to_level(level = "No conviction recorded") |>
+             fct_infreq())
+}
+
+stays <- add_msc_group(stays)
+
+# msc_group should refine conviction, not duplicate it:
+# every "No conviction recorded" row should have conviction == "None"
+stays |> count(msc_group, conviction)
+
+bad <- filter(stays, msc_group == "No conviction recorded", conviction != "None")
+nrow(bad)
+if (nrow(bad) > 0) warning(nrow(bad), " stays have no MSC charge but a recorded conviction")
+
+# confirm that i haven't just made these two variables collinear
+table(stays$msc_group, stays$conviction)
+```
+
+## Step 4.3 Apply the recodes to stays, stints and convert character columns to factors
+
+Do all of these steps at the same time to both stints and stays, so it's easy to change them later / track what is being done to either of them, so they match exactly
+
+- Make sure that we order factors correctly (or leave unordered ones correctly unordered)
+- IDs and the facility list stay character (`keep_as_character`)
+
+Location variables (detention_facility_first, state_first, county_first, ...) stay as factors with all their levels. Turning them into dummy variables, lumping rare facilities, or using facilities as a grouping variable in a multilevel model are modeling choices for each analysis.
+
+```{r stints-recodes}
+stays <- stays |>
+  add_charge_group() |>
+  add_msc_group() |>
+  mutate(across(where(is.character) & !any_of(keep_as_character), as.factor))
+
+stints <- stints |>
+  add_charge_group() |>
+  add_msc_group() |>
+  mutate(across(where(is.character) & !any_of(keep_as_character), as.factor))
+```
+
+## Step 4.4 Factor diagnostics
+
+```{r factor_diagnostics}
+# variables with very many levels: candidates for lumping in the analyses
+stays |>
+  select(where(is.factor)) |>
+  summarise(across(everything(), nlevels)) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "n_levels") |>
+  arrange(desc(n_levels)) |>
+  print(n = Inf)
+```
+
+# STEP 5: Missing Data Diagnostics
+
+First, understand missingness patterns in the dataset.
+
+Missing values are not imputed here (see the decision log): imputation happens in the processing document, fit on the training data only. The problematic ones are expected to be
+
+- Those missing \> 50% (`flag_na_threshold`)
+- Thematically related ones (that were all collected at the same time, e.g. bond related variables) have the same missingness patterns
+
+```{r}
+missing_summary <- tibble(
+  variable       = names(stays),
+  number_missing = colSums(is.na(stays)),
+  prop_missing   = colMeans(is.na(stays))
+) |>
+  mutate(flagged = prop_missing > flag_na_threshold) |>
+  filter(number_missing > 0) |>
+  arrange(desc(prop_missing))
+
+missing_summary |> print(n = Inf)
+```
+
+## Step 5.1 Plots of missing data patterns
+
+```{r missing-patterns}
+# the variables with the most missingness (with all ~70 columns, md.pattern prints hundreds of pages)
+missing_vars <- c("religion", "initial_bond_set_amount", "case_threat_level", "msc_charge", "ethnicity", "felon", "departure_country", "final_charge", "final_order_date")
+
+# using a small sample for ease of debugging
+sample <- stays |> slice_sample(n = min(1000, nrow(stays)))
+md.pattern(select(sample, any_of(missing_vars)), rotate.names=TRUE)
+
+md.pattern(select(stays, any_of(missing_vars)), rotate.names=TRUE)
+# shows the missing data patterns and how many stays have each
+
+missing_df <- sample |> mutate(
+  final_order_date = as.numeric(final_order_date)) |>
+  select(any_of(missing_vars)) |>
+  mutate(across(where(is.factor), as.character)) |>
+  data.frame() |> missing_data.frame()
+image(missing_df)
+hist(missing_df)
+
+# Below are tables showing the differences in values of fully observed variables in a complete case sample vs. the sample that would be omitted in a complete case analysis
+# (complete case = observed on all the variables in missing_df above)
+complete_rows <- complete.cases(select(sample, any_of(names(missing_df@variables))))
+stays_cleaned_omit <- sample[!complete_rows,]
+stays_cleaned_fullobs <- sample[complete_rows,]
+c(fully_observed = nrow(stays_cleaned_fullobs), omitted = nrow(stays_cleaned_omit))
+
+results_table <- matrix(nrow=2, ncol=2)
+colnames(results_table) <- c("Fully observed variables", "Omitted sample")
+rownames(results_table) <- c("n_stays", "final_order_before_book_in")
+
+# print pretty
+results_table["n_stays",] <- c(
+  mean(stays_cleaned_fullobs$n_stays),
+  mean(stays_cleaned_omit$n_stays) )
+
+results_table["final_order_before_book_in",] <- c(
+  mean(stays_cleaned_fullobs$final_order_before_book_in, na.rm = TRUE),
+  mean(stays_cleaned_omit$final_order_before_book_in, na.rm = TRUE) )
+
+results_table <- round(results_table,2)
+
+knitr::kable(results_table, "simple")
+```
+
+## Step 5.2 Which variables are missing together
+
+Columns that are missing on exactly the same rows usually come from the same source, or only apply to one subgroup (structural missingness, see Step 5.3).
+
+```{r missing-groups}
+na_cols <- names(stays)[map_lgl(stays, anyNA)]
+
+na_groups <- tibble(
+  col       = na_cols,
+  n_missing = map_int(na_cols, \(x) sum(is.na(stays[[x]]))),
+  pattern   = map_chr(na_cols, \(x) rlang::hash(is.na(stays[[x]])))
+) |>
+  group_by(pattern) |>
+  filter(n() > 1) |>
+  summarise(n_missing = first(n_missing),
+            columns   = paste(col, collapse = ", "),
+            .groups   = "drop") |>
+  select(-pattern) |>
+  arrange(desc(n_missing))
+
+na_groups
+```
+
+Structurally missing variables found here (e.g. ethnicity and felon if they turn out to be recorded only for criminal-program cases) can be added to add_structural_levels() in the code block below.
+
+## Step 5.3 Encode structural missingness
+
+Some variables are missing because they don't apply, not because the value is unknown. For example, case_threat_level only exists for people with a conviction. These should become an explicit category, not be imputed.
+
+```{r}
+# confirm the pattern before recoding: NA threat level should line up with no conviction
+stays |> count(conviction, is.na(case_threat_level))
+
+mismatch <- mean(is.na(stays$case_threat_level) != (stays$msc_group == "No conviction recorded"))
+mismatch
+if (mismatch > 0) warning(sprintf("%.1f%% of rows break the threat-level / no-conviction pattern", 100 * mismatch))
+
+add_structural_levels <- function(df) {
+  df |>
+    mutate(case_threat_level = case_threat_level |>
+             as.character() |>
+             replace_na("No conviction") |>
+             factor() |>
+             fct_relevel("No conviction"))
+}
+
+stays <- add_structural_levels(stays)
+stints <- add_structural_levels(stints)
+
+# real missingness after the structural recode
+missing_summary_after <- tibble(
+  variable       = names(stays),
+  number_missing = colSums(is.na(stays)),
+  prop_missing   = colMeans(is.na(stays))
+) |>
+  mutate(flagged = prop_missing > flag_na_threshold) |>
+  filter(number_missing > 0) |>
+  arrange(desc(prop_missing))
+
+missing_summary_after |> print(n = Inf)
+```
+
+# STEP 6: Save
+
+In dev mode the files get a `_dev` suffix, so the sample can never overwrite the full cleaned data. The processing document reads the files with the same suffix.
+
+```{r save}
+suffix <- if (dev_mode) "_dev" else ""
+
+log_rows("cleaned")
+row_log
+
+saveRDS(list(row_log = row_log, missing_summary = missing_summary,
+             missing_summary_after = missing_summary_after, na_groups = na_groups,
+             stays_stints_check = stays_stints_check, age_check = age_check,
+             redundant_stays = redundant_stays, redundant_stints = redundant_stints,
+             vif = vif_table, aliased_terms = aliased_terms,
+             extract_date = most_recent_date, window_start = window_start,
+             short_window_start = short_window_start, recent_cutoff_days = recent_cutoff_days,
+             dev_mode = dev_mode),
+        file.path(data_dir, paste0("cleaning_report", suffix, ".rds")))
+
+saveRDS(stays,  file.path(data_dir, paste0("stays_clean", suffix, ".rds")))
+saveRDS(stints, file.path(data_dir, paste0("stints_clean", suffix, ".rds")))
+
+sessionInfo()
+```

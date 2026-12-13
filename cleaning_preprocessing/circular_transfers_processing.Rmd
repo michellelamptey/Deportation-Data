@@ -1,0 +1,907 @@
+---
+title: "circular_transfers_processing_analysis"
+output:
+  pdf_document:
+    latex_engine: xelatex   # handles the arrows and other non-ASCII characters
+date: "2026-12-03"
+params:
+  window: "long"     # "long" (book-ins from 2022-10-01) or "short" (from 2025-01-20); run_all.R knits both
+  dev_mode: true     # must match the cleaning run (reads the _dev files)
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Research Question 1: What Predicts Circular Transfers?
+
+**Dataset:** detention_stays and detention_stints (stays_clean.rds and stints_clean.rds from data_cleaning.Rmd)
+
+**Research Question:** What predicts whether a detention stay includes a circular transfer?
+
+**Unit:** one stay
+
+**Outcome:** circular_transfer = 1 if the stay's sequence of facilities returns to a facility it already left (A → B → A), 0 otherwise. The sequence is built from the cleaned stints (Step 2).
+
+**Prediction point:** initial book-in. Only information known at the first book-in may be used as a predictor. This one rule settles most of the open "MODELING CHOICE" questions (see Step 2.3).
+
+**Window:** this document is knit once per window (`params$window`). The long window starts 2022-10-01, the short one 2025-01-20. Every choice made from the data (hub rule, follow-up cutoff, split dates) is computed from the short-window stays in both runs, so both windows have the same outcome definition and the same validation and test periods. The comparison table at the end then shows the effect of more training history only.
+
+**History-based predictors:** the direct-return labels and history rates from `load_data.R` (teammate's pipeline) are built in Step 2.1, from the same cleaned stints, and joined to each stay at its first facility as of its book-in date.
+
+```{r params}
+window               <- params$window
+dev_mode             <- params$dev_mode
+data_dir             <- "../Data"
+suffix               <- if (dev_mode) "_dev" else ""
+hub_change_threshold <- 0.05    # if fewer than 5% of stays change, hubs count as transfers
+follow_up_quantile   <- 0.90    # follow-up long enough to see 90% of the returns that happen
+lump_min             <- 30      # facilities with fewer training stays become "Other facility"
+test_share           <- 0.30    # last 30% of short-window book-ins (same test period in both windows)
+validation_share     <- 0.20    # last 20% of the remaining short-window book-ins
+auc_tolerance        <- 0.005   # use imputed data if its validation AUC >= complete-case AUC - 0.005
+cc_max_na            <- 0.50    # complete-case model uses predictors with at most 50% missing
+min_cc_rows          <- 200     # minimum complete validation rows for a fair comparison ...
+min_cc_pos           <- 20      # ... and minimum positives among them
+set.seed(2026)
+stopifnot(window %in% c("long", "short"))
+```
+
+# Step 1: Load the cleaned data
+
+```{r}
+library(tidyverse)
+library(lubridate)
+library(DBI)
+library(duckdb)
+library(glmnet)
+
+stays  <- readRDS(file.path(data_dir, paste0("stays_clean", suffix, ".rds")))
+stints <- readRDS(file.path(data_dir, paste0("stints_clean", suffix, ".rds")))
+report <- readRDS(file.path(data_dir, paste0("cleaning_report", suffix, ".rds")))
+
+# the short window is a filter on the long one
+if (window == "short") {
+  stays  <- filter(stays, in_short_window)
+  stints <- semi_join(stints, stays, by = "stay_ID")
+}
+c(window = window, n_stays = nrow(stays), n_stints = nrow(stints))
+```
+
+## Step 1.1 Dependencies found in the cleaning document
+
+Hierarchies (keep one level per hierarchy, Step 3.1), combinations of two columns that determine a third, and exact linear combinations. Computed in data_cleaning.Rmd on the long window.
+
+```{r dependencies}
+report$redundant_stays$fd |> filter(!two_way) |> print(n = Inf)   # hierarchies
+nrow(report$redundant_stays$fd_combo)                              # A + B -> C (full list in cleaning_report.rds)
+report$redundant_stays$lin_deps                                    # exact linear combinations
+```
+
+# Step 2: DATA PROCESSING
+
+Different approaches to the circular transfer question:
+
+- which facilities have the most common transfers? (first, last, most circular transfers, most transfers period) --\> create dummy variables for each facility
+- which demographics of the detainee predict transfers? (IGNORING FACILITY INFO)
+
+**Note**
+
+- Collapse consecutive repeats first (rle()). "KRO; KRO" is two stints in a row at the same facility. That can be a data artifact or a booking change without moving, not a circular transfer.
+- The sequence is built from the cleaned stints (duplicates removed in the cleaning document), in book-in order. The `detention_facility_codes_all` string from the stays file is also parsed (split on ; and trim spaces), and the two versions are compared below.
+- Hold rooms and hubs: compute the outcome both ways, report how many stays change, and let a prespecified rule choose. If fewer than 5% of stays change, the choice doesn't matter much: use the simple version and say so. If more change, the hub version mostly measures routine transport logistics, so the version without hubs is the better measure of "being moved back and forth."
+
+```{r outcome}
+split_codes <- function(x) map(str_split(x, ";"), \(v) str_trim(v[v != ""]))
+
+is_circular <- function(codes) any(duplicated(rle(codes)$values))
+
+# look at the codes to decide what counts as a hold room / hub
+stays |>
+  mutate(codes = split_codes(detention_facility_codes_all)) |>
+  unnest(codes) |>
+  count(codes, sort = TRUE) |>
+  filter(str_detect(codes, "HOLD|HUB"))
+
+hold_hub_pattern <- "HOLD|HUB"   # adjust after looking at the list above
+
+# facility sequence from the cleaned stints, in book-in order
+stint_seqs <- stints |>
+  arrange(stay_ID, book_in_date_time) |>
+  group_by(stay_ID) |>
+  summarise(facility_seq  = list(as.character(detention_facility_code)),
+            tied_book_ins = anyDuplicated(book_in_date_time) > 0,   # order between these stints is arbitrary
+            .groups = "drop")
+
+stays <- stays |>
+  left_join(stint_seqs, by = "stay_ID") |>
+  mutate(
+    facility_seq          = map(facility_seq, \(v) if (is.null(v)) character() else v),
+    facility_seq_string   = split_codes(detention_facility_codes_all),
+    facility_seq_nohub    = map(facility_seq, \(v) v[!str_detect(v, hold_hub_pattern)]),
+    ever_transferred      = map_int(facility_seq, \(v) length(rle(v)$values)) > 1,
+    circular_naive        = map_lgl(facility_seq, is_circular),
+    circular_nohub        = map_lgl(facility_seq_nohub, is_circular),
+    circular_naive_string = map_lgl(facility_seq_string, is_circular)
+  )
+
+# stints version vs. the string in the stays file: how many stays disagree?
+stays |> count(circular_naive, circular_naive_string)
+c(n_disagree = sum(stays$circular_naive != stays$circular_naive_string),
+  share_disagree = mean(stays$circular_naive != stays$circular_naive_string))
+# stays where some stints share a book-in time (their order, and so the sequence, is uncertain)
+count(stays, tied_book_ins)
+
+# how much does the hub decision matter?
+stays |> count(circular_naive, circular_nohub)
+
+# decided on the short-window stays in both runs, so both windows use the same outcome definition
+short <- filter(stays, in_short_window)
+hub_share_changed <- mean(short$circular_naive != short$circular_nohub)
+hub_choice <- if (hub_share_changed < hub_change_threshold) "naive" else "nohub"
+c(share_changed = round(hub_share_changed, 4), choice = hub_choice)
+
+stays <- stays |>
+  mutate(
+    circular_transfer = if (hub_choice == "naive") circular_naive else circular_nohub)
+
+stays |> count(ever_transferred, circular_transfer)
+```
+
+## Step 2.1 History-based rate predictors (from load_data.R)
+
+The labels below is `build_direct_return_labels.sql` run on the cleaned stays and stints of this window. The integrity checks stop the run if the data are inconsistent.
+
+CHANGE: the previous features were built per arrival. At a stay's book-in nobody has moved yet, so the route-based features (`route_*`, `recent_route_rate`, `inbound_hours`, `visit_number`, ...) do not exist. What does exist is the history of the **first facility** and of the **person**: history tables (`daily_outcomes`, `accumulated`) are kept as they are and joined to each stay on its first facility code, as of the day before its book-in. A rate only uses outcomes resolved before the book-in day, and arrival counts only use arrivals before the book-in.
+
+```{r constants}
+# constants from load_data.R
+SEED <- 812L
+THREADS <- 6L
+MEMORY_LIMIT <- "7GB"
+EARLY_FALLBACK <- 0.062                      # his early-history fallback rate
+POOLING <- c(origin = 20, destination = 20)  # his pooling strengths (route 5 and recent route 10 are not used at book-in)
+RATE_COLS <- c("asof_rate", "origin_rate", "destination_rate")
+TIME_COLS <- c("book_in_hour", "book_in_weekday", "calendar_day")
+COUNT_COLS <- c("origin_labels", "destination_labels", "destination_arrivals_30d", "previous_person_arrivals")
+HISTORY_FEATURES <- c(RATE_COLS, TIME_COLS, COUNT_COLS)
+ORIGINAL_LABEL_COUNTS <- c(arrivals = 1823112, resolved = 1736306, positives = 108103)
+```
+
+```{r sql}
+LABEL_SQL <- r"---(.mode csv
+-- Run from the project root with DuckDB. Set label_output_dir before loading to change the output directory.
+
+
+CREATE TEMP TABLE source_stints AS
+SELECT nullif(trim(stay_ID),'') AS stay_id,
+       nullif(trim(unique_identifier),'') AS person_id,
+       nullif(trim(stint_ID),'') AS stint_id,
+       nullif(trim(detention_facility_code),'') AS code,
+       try_cast(book_in_date_time AS TIMESTAMP) AS booked_in,
+       try_cast(book_out_date_time AS TIMESTAMP) AS booked_out,
+       try_cast(stay_book_in_date_time AS TIMESTAMP) AS source_stay_start,
+       try_cast(stay_book_out_date_time AS TIMESTAMP) AS source_stay_end,
+       nullif(lower(trim(detention_release_reason)),'') AS disposition,
+       cast(coalesce(duplicate_drop_row,'false') AS BOOLEAN) AS drop_flag,
+       file_original, sheet_original, row_original
+FROM read_csv('data/processed/detention-stints-latest-*.csv', all_varchar=true, header=true, delim=',');
+
+CREATE TEMP TABLE stays AS
+SELECT nullif(trim(stay_ID),'') AS stay_id,
+       nullif(trim(unique_identifier),'') AS person_id,
+       try_cast(stay_book_in_date_time AS TIMESTAMP) AS stay_start,
+       try_cast(stay_book_out_date_time AS TIMESTAMP) AS stay_end,
+       nullif(lower(trim(stay_release_reason)),'') AS stay_disposition,
+       nullif(lower(trim(stay_release_reason_simple)),'') AS simple_stay_disposition,
+       cast(n_stints AS BIGINT) AS expected_stints
+FROM read_csv('data/processed/detention-stays-latest_*.csv', all_varchar=true, header=true, delim=',');
+
+-- An unplaced stint could change any sequence in its known stay. Abort for review.
+SELECT CASE WHEN count(*)=0 THEN true ELSE error('A linkable row has no usable book-in or facility code') END AS checked
+FROM source_stints WHERE stay_id IS NOT NULL AND NOT drop_flag AND (booked_in IS NULL OR code IS NULL);
+SELECT CASE WHEN count(*)=count(DISTINCT stay_id) THEN true ELSE error('Stay keys are missing or repeated') END AS checked
+FROM stays;
+
+CREATE TEMP TABLE retained AS
+SELECT * FROM source_stints
+WHERE NOT drop_flag AND stay_id IS NOT NULL AND person_id IS NOT NULL;
+
+WITH actual AS (
+    SELECT stay_id, min(person_id) AS person_id, count(DISTINCT person_id) AS persons,
+           min(source_stay_start) AS stay_start, count(DISTINCT source_stay_start) AS starts,
+           count(*) AS n
+    FROM retained GROUP BY stay_id
+)
+SELECT CASE WHEN count(*)=0 THEN true ELSE error('Retained stints do not reconcile to stays') END AS checked
+FROM stays FULL JOIN actual USING(stay_id)
+WHERE actual.n IS DISTINCT FROM stays.expected_stints
+   OR persons IS DISTINCT FROM 1 OR starts IS DISTINCT FROM 1
+   OR actual.person_id IS DISTINCT FROM stays.person_id OR actual.stay_start IS DISTINCT FROM stays.stay_start;
+
+-- A group of simultaneous starts is kept as one unresolved block. No row-order tiebreaker.
+CREATE TEMP TABLE start_groups AS
+SELECT stay_id, booked_in, count(*) AS row_count,
+       CASE WHEN count(*)=1 THEN min(code) END AS code,
+       max(booked_out) AS group_bookout,
+       CASE WHEN count(*)=1 THEN min(disposition) END AS disposition,
+       CASE WHEN count(*)=1 THEN min(stint_id) END AS stint_id,
+       CASE WHEN count(*)=1 THEN min(file_original) END AS original_file,
+       CASE WHEN count(*)=1 THEN min(sheet_original) END AS original_sheet,
+       CASE WHEN count(*)=1 THEN min(row_original) END AS original_row,
+       bool_or(booked_out<booked_in OR booked_in<stay_start OR booked_in>stay_end
+               OR booked_out>stay_end OR (source_stay_end IS NOT NULL AND source_stay_end IS DISTINCT FROM stay_end)) AS bad_bounds
+FROM retained JOIN stays USING(stay_id)
+GROUP BY stay_id, booked_in;
+
+CREATE TEMP TABLE visits AS
+WITH previous AS (
+    SELECT *, lag(code) OVER times AS prev_code,
+           lag(group_bookout) OVER times AS prev_bookout,
+           lag(disposition) OVER times AS prev_disposition,
+           max(group_bookout) OVER (times ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS latest_earlier_bookout
+    FROM start_groups WINDOW times AS(PARTITION BY stay_id ORDER BY booked_in)
+), marked AS (
+    SELECT *, row_count>1 OR coalesce(bad_bounds,false)
+              OR coalesce(latest_earlier_bookout>booked_in,false) AS chronology_uncertain,
+           CASE WHEN code IS NOT NULL AND code=prev_code THEN 0 ELSE 1 END AS new_visit
+    FROM previous
+), numbered AS (
+    SELECT *, sum(new_visit) OVER (PARTITION BY stay_id ORDER BY booked_in ROWS UNBOUNDED PRECEDING)::BIGINT AS visit_number
+    FROM marked
+)
+SELECT stay_id, visit_number, min(code) AS code, min(booked_in) AS arrived_at,
+       first(group_bookout ORDER BY booked_in DESC) AS departed_at,
+       first(disposition ORDER BY booked_in DESC) AS disposition,
+       first(stint_id ORDER BY booked_in) AS arrival_stint_id,
+       first(original_file ORDER BY booked_in) AS arrival_source_file,
+       first(original_sheet ORDER BY booked_in) AS arrival_source_sheet,
+       first(original_row ORDER BY booked_in) AS arrival_source_row,
+       first(chronology_uncertain ORDER BY booked_in) AS arrival_order_uncertain,
+       bool_or(chronology_uncertain OR (new_visit=0 AND
+           (prev_bookout IS NULL OR coalesce(prev_disposition=stay_disposition,false)
+            AND simple_stay_disposition IN ('released','deported')))) AS visit_order_uncertain,
+       sum(row_count)::BIGINT AS visit_stint_rows
+FROM numbered JOIN stays USING(stay_id)
+GROUP BY stay_id, visit_number;
+
+-- An inbound candidate is a recorded visit/block after the first. Its label is
+-- unknown when the inbound move itself cannot be established.
+CREATE TEMP TABLE assessed AS
+WITH adjacent AS (
+    SELECT *,
+           lag(code) OVER chain AS origin_code,
+           lag(departed_at) OVER chain AS origin_departed_at,
+           lag(disposition) OVER chain AS origin_disposition,
+           lag(visit_order_uncertain) OVER chain AS origin_order_uncertain,
+           lead(visit_number) OVER chain AS next_visit_number,
+           lead(code) OVER chain AS next_code,
+           lead(arrived_at) OVER chain AS next_arrived_at,
+           lead(arrival_order_uncertain) OVER chain AS next_order_uncertain
+    FROM visits WINDOW chain AS(PARTITION BY stay_id ORDER BY visit_number)
+), paths AS (
+    SELECT adjacent.*, stays.person_id, stay_start, stay_end, stay_disposition, simple_stay_disposition,
+           CASE
+             WHEN origin_code IS NULL OR code IS NULL OR arrival_order_uncertain OR origin_order_uncertain
+                  OR origin_departed_at>arrived_at THEN 'unknown_inbound_order'
+             WHEN origin_departed_at IS NULL OR origin_disposition IS DISTINCT FROM 'transferred'
+                  THEN 'unknown_inbound_transfer_evidence'
+             ELSE 'confirmed'
+           END AS inbound_status
+    FROM adjacent JOIN stays USING(stay_id) WHERE visit_number>1
+), classified AS (
+    SELECT *, CASE
+         WHEN inbound_status<>'confirmed' THEN inbound_status
+         WHEN visit_order_uncertain OR next_order_uncertain
+              OR (next_visit_number IS NOT NULL AND next_code IS NULL)
+              OR departed_at>next_arrived_at THEN 'unknown_outcome_order'
+         WHEN next_visit_number IS NOT NULL AND
+              (departed_at IS NULL OR disposition IS DISTINCT FROM 'transferred')
+              THEN 'unknown_outbound_transfer_evidence'
+         WHEN next_visit_number IS NOT NULL AND next_code=origin_code THEN 'direct_return'
+         WHEN next_visit_number IS NOT NULL THEN 'next_transfer_to_other_code'
+         WHEN departed_at=stay_end AND disposition=stay_disposition
+              AND simple_stay_disposition IN ('released','deported') THEN 'verified_release_or_deportation'
+         WHEN stay_end IS NULL THEN 'unknown_open_stay'
+         ELSE 'unknown_terminal_disposition'
+       END AS outcome_reason
+    FROM paths
+)
+SELECT person_id, stay_id, stay_start, visit_number, arrived_at,
+       arrival_stint_id, arrival_source_file, arrival_source_sheet, arrival_source_row,
+       origin_code, code AS destination_code, origin_departed_at, origin_disposition,
+       departed_at, disposition AS destination_disposition, next_arrived_at, next_code,
+       stay_end, stay_disposition, simple_stay_disposition, visit_stint_rows,
+       inbound_status, outcome_reason,
+       CASE WHEN outcome_reason='direct_return' THEN true
+            WHEN outcome_reason IN ('next_transfer_to_other_code','verified_release_or_deportation') THEN false
+       END AS direct_return
+FROM classified;
+
+CREATE TEMP TABLE label_counts AS
+SELECT inbound_status, outcome_reason,
+       CASE WHEN direct_return THEN 'true' WHEN direct_return=false THEN 'false' ELSE 'unknown' END AS label_state,
+       count(*) AS candidate_arrivals
+FROM assessed GROUP BY ALL ORDER BY inbound_status, outcome_reason;
+
+-- Validate nullable outcomes and uniqueness before writing anything.
+SELECT CASE WHEN count(*)=count(DISTINCT(stay_id,visit_number)) THEN true ELSE error('Duplicate candidate key') END AS checked
+FROM assessed;
+SELECT CASE WHEN count(*)=0 THEN true ELSE error('Inconsistent label or sequence') END AS checked
+FROM assessed
+WHERE (inbound_status<>'confirmed' AND direct_return IS NOT NULL)
+   OR (direct_return IS TRUE AND (next_code IS DISTINCT FROM origin_code OR origin_code=destination_code OR next_arrived_at<=arrived_at))
+   OR (outcome_reason='next_transfer_to_other_code' AND (next_code=origin_code OR next_code=destination_code OR next_arrived_at<=arrived_at))
+   OR (starts_with(outcome_reason,'unknown_') IS DISTINCT FROM (direct_return IS NULL))
+   OR (outcome_reason='verified_release_or_deportation' AND (next_arrived_at IS NOT NULL OR departed_at IS DISTINCT FROM stay_end));
+
+COPY (SELECT * FROM assessed ORDER BY stay_id, visit_number)
+TO (coalesce(getvariable('label_output_dir')::VARCHAR, '.') || '/ice_direct_return_labels.parquet') (FORMAT PARQUET, COMPRESSION ZSTD);
+COPY label_counts TO (coalesce(getvariable('label_output_dir')::VARCHAR, '.') || '/ice_direct_return_counts.csv') (HEADER, DELIMITER ',');
+SELECT * FROM label_counts;
+SELECT count(*) AS candidates, count_if(inbound_status='confirmed') AS confirmed_inbound,
+       count(direct_return) AS resolved, count_if(direct_return) AS returns,
+       count_if(direct_return=false) AS nonreturns, count_if(direct_return IS NULL) AS unresolved
+FROM assessed;
+)---"
+
+# His build_features.sql, adapted to one row per stay. The events, daily_outcomes and
+# accumulated tables are his, unchanged except for the two fixed date caps of his
+# tune/select/final stages (not used here). His per-arrival operational, periods,
+# inputs and feature_rows tables are replaced by stay_inputs / stay_feature_rows.
+FEATURE_SQL <- r"---(-- Run using DuckDB from the bundle working directory. Set variables to override paths.
+SET threads=6;
+SET memory_limit='7GB';
+
+CREATE TEMP TABLE events AS
+SELECT person_id, stay_id, visit_number, stay_start, arrived_at, origin_departed_at,
+       origin_code, destination_code, origin_code||'>'||destination_code AS route,
+       direct_return,
+       CASE WHEN outcome_reason IN ('direct_return','next_transfer_to_other_code') THEN next_arrived_at
+            WHEN outcome_reason='verified_release_or_deportation' THEN departed_at END AS resolved_at
+FROM read_parquet(coalesce(getvariable('label_path')::VARCHAR,'ice_direct_return_labels.parquet'))
+WHERE inbound_status='confirmed';
+
+CREATE TEMP TABLE daily_outcomes AS
+SELECT resolved_at::DATE AS known_day,route,origin_code,destination_code,count(*) AS n,count_if(direct_return) AS k
+FROM events WHERE direct_return IS NOT NULL AND resolved_at IS NOT NULL
+GROUP BY ALL;
+
+CREATE TEMP TABLE accumulated AS
+WITH grouped AS (
+    SELECT CASE WHEN grouping(route)=0 THEN 'route' WHEN grouping(origin_code)=0 THEN 'origin'
+                WHEN grouping(destination_code)=0 THEN 'destination' ELSE 'overall' END AS level,
+           coalesce(route,origin_code,destination_code,'all') AS key,known_day,sum(n) AS n,sum(k) AS k
+    FROM daily_outcomes GROUP BY GROUPING SETS ((route,known_day),(origin_code,known_day),(destination_code,known_day),(known_day))
+)
+SELECT level,key,known_day,sum(n) OVER w AS n,sum(k) OVER w AS k
+FROM grouped WINDOW w AS (PARTITION BY level,key ORDER BY known_day ROWS UNBOUNDED PRECEDING);
+
+-- one row per stay: its first facility code and book-in day
+CREATE TEMP TABLE stay_inputs AS
+SELECT stay_id, person_id, stay_start, first_code, stay_start::DATE AS feature_day
+FROM stay_first_codes;
+
+CREATE TEMP TABLE stay_feature_rows AS
+WITH global_history AS (SELECT * FROM accumulated WHERE level='overall'),
+     origin_history AS (SELECT * FROM accumulated WHERE level='origin'),
+     dest_history AS (SELECT * FROM accumulated WHERE level='destination'),
+     merged AS (
+         SELECT i.*, coalesce(g.k/nullif(g.n,0),0.062) AS asof_rate,
+                coalesce(s.n,0) AS origin_labels,coalesce(s.k,0) AS origin_returns,
+                coalesce(d.n,0) AS destination_labels,coalesce(d.k,0) AS destination_returns,
+                greatest(g.known_day,s.known_day,d.known_day) AS latest_history_day
+         FROM stay_inputs i
+         ASOF LEFT JOIN global_history g ON i.feature_day>g.known_day
+         ASOF LEFT JOIN origin_history s ON i.first_code=s.key AND i.feature_day>s.known_day
+         ASOF LEFT JOIN dest_history d ON i.first_code=d.key AND i.feature_day>d.known_day
+     )
+SELECT *,
+       (origin_returns+20*asof_rate)/(origin_labels+20) AS origin_rate,
+       (destination_returns+20*asof_rate)/(destination_labels+20) AS destination_rate,
+       (SELECT count(*) FROM events e WHERE e.destination_code=merged.first_code
+           AND e.arrived_at<merged.stay_start AND e.arrived_at>=merged.stay_start-INTERVAL 30 DAY) AS destination_arrivals_30d,
+       (SELECT count(*) FROM events e WHERE e.person_id=merged.person_id
+           AND e.arrived_at<merged.stay_start) AS previous_person_arrivals,
+       hour(stay_start) AS book_in_hour,
+       dayofweek(stay_start) AS book_in_weekday,
+       date_diff('day',DATE '2022-10-01',stay_start::DATE) AS calendar_day
+FROM merged;
+
+SELECT CASE WHEN count(*)=0 THEN true ELSE error('An outcome feature uses non-prior history') END AS checked
+FROM stay_feature_rows WHERE latest_history_day>=feature_day;
+SELECT * FROM stay_feature_rows ORDER BY stay_id;
+)---"
+```
+
+```{r helpers}
+# helper functions
+ice_assert <- function(condition, message) {
+  if (!isTRUE(condition)) stop(message, call. = FALSE)
+  invisible(TRUE)
+}
+
+file_sha256 <- function(path) {
+  ice_assert(file.exists(path) && !dir.exists(path), paste("File does not exist:", path))
+  digest::digest(file = path, algo = "sha256")
+}
+
+ice_connect <- function(threads = THREADS, memory_limit = MEMORY_LIMIT) {
+  connection <- DBI::dbConnect(duckdb::duckdb(), dbdir = ":memory:", bigint = "numeric")
+  DBI::dbExecute(connection, paste0("SET threads = ", as.integer(threads)))
+  DBI::dbExecute(connection, paste0("SET memory_limit = ", DBI::dbQuoteString(connection, memory_limit)))
+  # needs DuckDB's ICU extension; R date-times are registered as plain UTC timestamps, so the run does not depend on it
+  tryCatch(DBI::dbExecute(connection, "SET TimeZone = 'UTC'"),
+           error = function(e) message("DuckDB time zone not set (ICU extension unavailable); timestamps are plain UTC"))
+  DBI::dbExecute(connection, "SET preserve_insertion_order = true")
+  connection
+}
+
+ice_normalise_frame <- function(frame) {
+  for (name in names(frame)) {
+    if (inherits(frame[[name]], "integer64")) frame[[name]] <- as.numeric(frame[[name]])
+    if (inherits(frame[[name]], "POSIXt")) {
+      frame[[name]] <- as.POSIXct(as.numeric(frame[[name]]), origin = "1970-01-01", tz = "UTC")
+    }
+  }
+  frame
+}
+
+ice_strip_cli_mode <- function(sql) {
+  lines <- strsplit(sql, "\n", fixed = TRUE)[[1]]
+  lines <- lines[!grepl("^\\s*\\.mode\\s+\\S+\\s*$", lines, perl = TRUE)]
+  ice_assert(!any(grepl("^\\s*\\.", lines, perl = TRUE)), "Unexpected DuckDB CLI directive")
+  paste(lines, collapse = "\n")
+}
+
+# the whole read_csv(...) becomes the cleaned table
+ice_label_sql <- function() {
+  sql <- LABEL_SQL
+  replacements <- c(
+    "read_csv('data/processed/detention-stints-latest-*.csv', all_varchar=true, header=true, delim=',')" = "stints_clean",
+    "read_csv('data/processed/detention-stays-latest_*.csv', all_varchar=true, header=true, delim=',')" = "stays_clean"
+  )
+  for (literal in names(replacements)) {
+    match <- gregexpr(literal, sql, fixed = TRUE)[[1]]
+    ice_assert(length(match) == 1L && match[1] > 0, "Recovered SQL input path changed unexpectedly")
+    sql <- sub(literal, replacements[[literal]], sql, fixed = TRUE)
+  }
+  sql
+}
+
+ice_run_sql <- function(connection, sql, threads, memory_limit) {
+  sql <- ice_strip_cli_mode(sql)
+  sql <- sub("SET threads=6;", paste0("SET threads=", as.integer(threads), ";"), sql, fixed = TRUE)
+  sql <- sub("SET memory_limit='7GB';", paste0("SET memory_limit=", DBI::dbQuoteString(connection, memory_limit), ";"), sql, fixed = TRUE)
+  # The native driver parses and executes all statements in order; only the final
+  # SELECT is returned. Every original SQL integrity check is still executed.
+  DBI::dbGetQuery(connection, sql)
+}
+```
+
+```{r labels}
+# cleaned tables, with only the columns SQL reads (factors back to text for DuckDB)
+as_sql_table <- function(df, cols) df |> select(all_of(cols)) |> mutate(across(where(is.factor), as.character))
+stint_sql_cols <- c("stay_ID", "unique_identifier", "stint_ID", "detention_facility_code",
+                    "book_in_date_time", "book_out_date_time", "stay_book_in_date_time",
+                    "stay_book_out_date_time", "detention_release_reason", "duplicate_drop_row",
+                    "file_original", "sheet_original", "row_original")
+stay_sql_cols  <- c("stay_ID", "unique_identifier", "stay_book_in_date_time", "stay_book_out_date_time",
+                    "stay_release_reason", "stay_release_reason_simple", "n_stints")
+
+con <- ice_connect(THREADS, MEMORY_LIMIT)
+duckdb::duckdb_register(con, "stints_clean", as_sql_table(stints, stint_sql_cols))
+duckdb::duckdb_register(con, "stays_clean",  as_sql_table(stays,  stay_sql_cols))
+
+# outputs (labels parquet + counts csv) go to one folder per window
+label_dir <- file.path(data_dir, paste0("direct_return_", window, suffix))
+dir.create(label_dir, showWarnings = FALSE)
+DBI::dbExecute(con, paste0("SET VARIABLE label_output_dir = ", DBI::dbQuoteString(con, normalizePath(label_dir))))
+
+label_summary <- ice_run_sql(con, ice_label_sql(), THREADS, MEMORY_LIMIT)
+DBI::dbGetQuery(con, "SELECT * FROM label_counts")   # his label table
+label_summary
+
+# count gate, as a printed comparison with the archived extract
+label_counts <- DBI::dbGetQuery(con, paste(
+  "SELECT count(*) AS arrivals, count(direct_return) AS resolved, count_if(direct_return) AS positives FROM assessed"))
+tibble(metric = names(ORIGINAL_LABEL_COUNTS),
+       this_run = as.numeric(unlist(label_counts[names(ORIGINAL_LABEL_COUNTS)])),
+       original_extract = ORIGINAL_LABEL_COUNTS) |>
+  mutate(difference = this_run - original_extract)
+# different window, de-duplication and (in dev mode) a sample. note that the original performance scores do not carry over
+```
+
+Cross-check: a direct return (A → B → A on the very next move) is a special case of a circular transfer, so every stay with a direct return should also be `circular_naive` (hubs counted, like his codes).
+
+```{r direct-return-check}
+direct_by_stay <- DBI::dbGetQuery(con,
+  "SELECT stay_id, bool_or(direct_return) AS any_direct_return FROM assessed GROUP BY stay_id")
+
+direct_check <- stays |>
+  left_join(direct_by_stay, by = c("stay_ID" = "stay_id")) |>
+  mutate(any_direct_return = coalesce(any_direct_return, FALSE))
+direct_check |> count(any_direct_return, circular_naive)
+c(direct_return_but_not_circular = sum(direct_check$any_direct_return & !direct_check$circular_naive))
+```
+
+```{r features}
+# one row per stay: first facility (first code of the stints sequence) and book-in time
+duckdb::duckdb_register(con, "stay_first_codes",
+  stays |>
+    transmute(stay_id = stay_ID, person_id = as.character(unique_identifier),
+              stay_start = stay_book_in_date_time,
+              first_code = map_chr(facility_seq, \(v) if (length(v)) v[1] else NA_character_)))
+
+DBI::dbExecute(con, paste0("SET VARIABLE label_path = ",
+                           DBI::dbQuoteString(con, normalizePath(file.path(label_dir, "ice_direct_return_labels.parquet")))))
+stay_features <- ice_normalise_frame(ice_run_sql(con, FEATURE_SQL, THREADS, MEMORY_LIMIT))
+DBI::dbDisconnect(con, shutdown = TRUE)
+
+# load_stage() checks at the stay level
+history_checks <- tibble(
+  check = c("one row per stay",
+            "every stay has history features",
+            "feature_day is the book-in date",
+            "outcome history strictly before book-in",
+            "rates finite and in [0, 1]",
+            "counts finite and >= 0",
+            "returns <= labels (origin, destination)"),
+  passed = c(!anyDuplicated(stay_features$stay_id),
+             setequal(stay_features$stay_id, stays$stay_ID),
+             all(as_date(stay_features$feature_day) == as_date(stay_features$stay_start)),
+             all(is.na(stay_features$latest_history_day) |
+                   stay_features$latest_history_day < stay_features$feature_day),
+             all(map_lgl(RATE_COLS, \(x) all(is.finite(stay_features[[x]]) & between(stay_features[[x]], 0, 1)))),
+             all(map_lgl(COUNT_COLS, \(x) all(is.finite(stay_features[[x]]) & stay_features[[x]] >= 0))),
+             all(stay_features$origin_returns <= stay_features$origin_labels &
+                   stay_features$destination_returns <= stay_features$destination_labels)))
+history_checks
+
+stay_features |> select(all_of(HISTORY_FEATURES)) |> summary()
+
+stays <- stays |>
+  left_join(stay_features |> select(stay_id, all_of(HISTORY_FEATURES)), by = c("stay_ID" = "stay_id"))
+```
+
+## Step 2.2 Restrict to relevant rows
+
+- Measure from the end of the data to choose the cutoff. Look at how long it takes circular stays to return to a facility, and cut off at the 90th percentile of that (`follow_up_quantile`).
+
+```{r}
+data_end <- report$extract_date   # the end of the extract via cleaning document
+data_end
+
+# how long into the stay do circular transfers become visible?
+# (time from stay book-in to the book-in of the first stint that returns to an earlier facility)
+days_to_return <- stints |>
+  mutate(detention_facility_code = as.character(detention_facility_code)) |>
+  # short-window circular stays in both runs, so both windows use the same follow-up cutoff
+  filter(stay_ID %in% stays$stay_ID[stays$circular_transfer & stays$in_short_window]) |>
+  # use the same codes as the chosen outcome definition
+  filter(hub_choice == "naive" | !str_detect(detention_facility_code, hold_hub_pattern)) |>
+  arrange(stay_ID, book_in_date_time) |>
+  group_by(stay_ID) |>
+  filter(detention_facility_code != lag(detention_facility_code, default = "")) |>   # collapse repeats
+  filter(duplicated(detention_facility_code)) |>                                       # revisits
+  summarise(first_return = min(book_in_date_time)) |>
+  left_join(select(stays, stay_ID, stay_book_in_date_time), by = "stay_ID") |>
+  mutate(d = as.numeric(difftime(first_return, stay_book_in_date_time, units = "days")))
+
+summary(days_to_return$d)
+min_follow_up <- if (nrow(days_to_return) > 0) {
+  days(ceiling(quantile(days_to_return$d, follow_up_quantile)))
+} else days(report$recent_cutoff_days)   # no circular stays at all: fall back to the cleaning cutoff
+min_follow_up
+
+stays <- stays |>
+  filter(as_date(stay_book_in_date_time) <= data_end - min_follow_up)
+c(n_stays = nrow(stays), circular_rate = mean(stays$circular_transfer))
+```
+
+This only counts returns that have already happened, so it slightly underestimates the follow-up needed. Say so in the write-up.
+
+Mention in the write-up the conundrum of: do we remove entries from rows that have dates after the transfer? e.g. see a judge after a transfer? the final order if it falls after book-in? (Step 2.3 answers it for this analysis: those columns are dropped.)
+
+## Step 2.3 Drop leaky variables
+
+Everything that is only known after the initial book-in has to go. These were the "Outstanding issues" in the cleaning document:
+
+- The facility list itself (detention_facility_codes_all, facility_seq\*) defines the outcome.
+- \_last and \_longest variables, n_stints and stay length: a \_last that differs from \_first means a transfer happened, so these reveal the outcome.
+- Release and departure variables (release\_*, stay_release_reason*, departed_date, departure_country, book_out\_\*) happen at the end of the stay.
+- bond_posted_amount / bond_posted_date: bond is posted after book-in and usually leads to release. initial_bond_set_amount is set during the stay, so it goes too.
+- final_order_date: keep only the part known at book-in. final_order_before_book_in (an existing order) is a legitimate, non-leaking predictor. final_order_yes_no and case_status describe the case as of the extract, so they go.
+- ever_sees_a_judge, already_seen_a_judge, stay_length_before_transfer: don't build these at all. Note that a final order doesn't mean the person saw a judge: expedited removal and reinstatement orders come from ICE. If you want a judge variable, build it from case_category or final_program.
+- Judgment calls kept as known at book-in: final_charge / charge_group, case_category, final_program, apprehension_final_program_group (recorded on the case; move them to leaky_cols if they turn out to be set later).
+
+```{r drop-leakage}
+leaky_cols <- c(
+  "detention_facility_codes_all", "facility_seq", "facility_seq_nohub", "facility_seq_string",
+  "ever_transferred", "circular_naive", "circular_nohub", "circular_naive_string", "tied_book_ins",
+  "n_stints", "n_stays", "stay_length_days",
+  "departed_date", "departure_country",
+  "bond_posted_amount", "bond_posted_date", "initial_bond_set_amount",
+  "final_order_date", "final_order_yes_no", "case_status",
+  "unique_identifier",          # an ID, not a predictor
+  "book_in_date_time_first"     # the book-in time again (date features come from stay_book_in_date_time)
+)
+
+stays_model <- stays |>
+  select(-any_of(leaky_cols),
+         -ends_with("_last"), -ends_with("_longest"),
+         -contains("release"), -contains("book_out"))
+
+# check what is left: every remaining column should be known at book-in
+names(stays_model)
+
+known_at_book_in <- c(
+  # key, outcome, split
+  "stay_ID", "circular_transfer", "stay_book_in_date_time", "in_short_window",
+  # person and case
+  "birth_year", "age_at_stay_book_in_approximate", "age_at_stint_book_in_approximate",
+  "gender", "marital_status", "religion", "ethnicity", "citizenship_country",
+  "entry_date", "entry_status", "book_in_criminality", "case_category", "case_threat_level",
+  "felon", "final_charge", "charge_group", "final_program", "apprehension_final_program_group",
+  "msc_charge", "most_serious_conviction_code", "msc_group", "conviction", "final_order_before_book_in",
+  # first facility and its location
+  "detention_facility_first", "detention_facility_code_first", "city_first", "state_first", "county_first",
+  "core_based_statistical_area_first", "core_based_statistical_area_code_first",
+  "core_based_statistical_area_type_first", "federal_court_district_of_confinement_first",
+  "federal_court_circuit_of_confinement_first",
+  # history-based rates (Step 2.1)
+  HISTORY_FEATURES)
+unexpected <- setdiff(names(stays_model), known_at_book_in)
+unexpected
+stopifnot(length(unexpected) == 0)   # a new column has to be classified as leaky or known at book-in first
+```
+
+# Step 3: Train/test split
+
+Train on earlier book-ins, test on later ones. That matches how the model would be used. The split dates are computed from the **short-window** stays in both runs, so the long and short windows share the same validation and test periods; the long window only adds earlier training stays.
+
+```{r split}
+short_book_ins <- stays_model |> filter(in_short_window) |> pull(stay_book_in_date_time)
+split_date <- quantile(short_book_ins, 1 - test_share, type = 1)
+val_date   <- quantile(short_book_ins[short_book_ins <= split_date], 1 - validation_share, type = 1)
+c(validation_from = format(val_date), test_from = format(split_date))
+
+train <- stays_model |> filter(stay_book_in_date_time <= val_date)
+valid <- stays_model |> filter(stay_book_in_date_time >  val_date, stay_book_in_date_time <= split_date)
+test  <- stays_model |> filter(stay_book_in_date_time >  split_date)
+
+c(train = nrow(train), valid = nrow(valid), test = nrow(test))
+c(train = mean(train$circular_transfer), valid = mean(valid$circular_transfer), test = mean(test$circular_transfer))
+# note: some training outcomes are only observed after the validation/test periods start
+# (the follow-up window runs past the split date); mention in the write-up
+```
+
+## Step 3.1 Choose a level of detail for location & dates
+
+From the cleaning document: district → circuit, county → CBSA and facility → city/state are hierarchies. Use one level per hierarchy, otherwise the coarse dummies are exact sums of the fine ones.
+
+Options:
+
+- state_first alone: few levels, easy to interpret
+- detention_facility_first lumped (fewer than `lump_min` = 30 training stays → "Other facility"): the most detail, likely the strongest predictor since transfers run through facility networks
+- Multilevel model with a random intercept per first facility (lme4::glmer(circular_transfer \~ ... + (1 \| detention_facility_first), family = binomial)): handles many facilities well without one dummy for each. A good second model to compare against glmnet.
+
+The lumping is decided on the training data only and then applied to validation and test. The book-in time is replaced with features after the split (his `calendar_day` is the trend, plus month of year), and the entry date becomes days since entry.
+
+```{r location}
+keep_facilities <- train |>
+  count(detention_facility_first) |>
+  filter(n >= lump_min) |>
+  pull(detention_facility_first) |>
+  as.character()
+length(keep_facilities)
+
+add_location_and_dates <- function(df) {
+  df |>
+    mutate(detention_facility_first = fct_other(detention_facility_first, keep = keep_facilities,
+                                                other_level = "Other facility"),
+           book_in_month_of_year = factor(month(stay_book_in_date_time, label = TRUE), ordered = FALSE),
+           days_since_entry = as.numeric(as_date(stay_book_in_date_time) - entry_date)) |>
+    select(-any_of(c("city_first", "county_first",
+                     "federal_court_circuit_of_confinement_first",
+                     "core_based_statistical_area_first",
+                     "core_based_statistical_area_code_first",
+                     "detention_facility_code_first",   # same as detention_facility_first, unlumped
+                     "entry_date", "stay_book_in_date_time", "in_short_window")))   # keep the levels you chose
+}
+
+train <- add_location_and_dates(train)
+valid <- add_location_and_dates(valid)
+test  <- add_location_and_dates(test)
+train |> count(detention_facility_first, sort = TRUE) |> print(n = 15)
+```
+
+# Step 4: Missing Data
+
+QUESTION: Which missing data imputation method do we want to use?
+
+- **Complete case analyses** (listwise deletion): Drop observations with missing data – this is the default for regression analysis. Weaknesses include that you lose power and it is biased if the data is MAR or MNAR.
+- **Mean imputation of predictors**: Fill in missing values of a variable with the mean of the variable. You get an accurate mean for target variable, but washes out correlations with other variables — it underestimates variance, causing an inflated number of false positives. Also, it can make truly skewed data look more normal when they shouldn't be.
+- **Dummy variable method for missingness in predictors**: Fill in missing values with 0's (or the mean) and create a new variable that is an indicator for missingness for the original variable with missing data, run a complete case analysis with the missing data indicator variable as a covariate. This gives unbiased estimates because distribution of covariates (incl. their missingness) is balanced at assignment due to RCT, but it does not work for missing outcome data or observational data. For prediction (this analysis) unbiased coefficients matter less than predictive accuracy, and the indicator lets the model use "missing" as information.
+
+Decision rule (fixed in advance): median imputation + missingness indicators (Step 4.1) is used if its validation AUC is at least the complete-case AUC minus `auc_tolerance`, compared on the same complete validation rows. If there are fewer than `min_cc_rows` complete validation rows or fewer than `min_cc_pos` positives among them, the comparison is not possible and the imputed data are used. The test set is not used for this choice.
+
+## Step 4.1 Median imputation + missingness indicators
+
+```{r impute}
+# logical predictors become 0/1 so they are imputed like the other numbers
+prep_logicals <- function(df) mutate(df, across(where(is.logical) & !any_of("circular_transfer"), as.numeric))
+train <- prep_logicals(train)
+valid <- prep_logicals(valid)
+test  <- prep_logicals(test)
+
+num_cols <- train |> select(where(is.numeric)) |> names()
+train_medians <- train |> summarise(across(all_of(num_cols), \(x) median(x, na.rm = TRUE)))
+
+impute_with <- function(df, medians) {
+  df |>
+    mutate(across(all_of(num_cols), list(missing = is.na), .names = "{.col}_missing")) |>
+    mutate(across(all_of(num_cols), \(x) replace_na(x, medians[[cur_column()]]))) |>
+    mutate(across(where(is.factor), \(x) fct_na_value_to_level(x, "Missing")))
+}
+
+train_impute <- impute_with(train, train_medians)
+valid_impute <- impute_with(valid, train_medians)    # validation uses TRAINING medians
+test_impute  <- impute_with(test,  train_medians)    # test uses TRAINING medians
+```
+
+Compare the data before and after imputation, to check that the imputation doesn't change the data too much (observed vs. imputed distributions, training data):
+
+```{r imputation-check}
+imputed_num <- num_cols[map_lgl(num_cols, \(x) anyNA(train[[x]]))]
+imputation_check <- map(imputed_num, \(x) tibble(
+  variable        = x,
+  pct_missing     = mean(is.na(train[[x]])),
+  observed_mean   = mean(train[[x]], na.rm = TRUE),
+  imputed_mean    = mean(train_impute[[x]]),
+  observed_sd     = sd(train[[x]], na.rm = TRUE),
+  imputed_sd      = sd(train_impute[[x]]),
+  observed_median = median(train[[x]], na.rm = TRUE))) |>
+  list_rbind()
+imputation_check
+
+# categorical predictors: share of the new "Missing" level
+train_impute |>
+  select(where(is.factor)) |>
+  summarise(across(everything(), \(x) mean(x == "Missing"))) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "share_missing") |>
+  filter(share_missing > 0) |>
+  arrange(desc(share_missing))
+```
+
+## Step 4.2 Complete case vs. imputed: validation AUC
+
+```{r imputation-decision}
+# AUC = prob that a random circular stay gets a higher score than a random non-circular stay
+auc <- function(y, p) {
+  y <- as.numeric(y); r <- rank(p); n1 <- sum(y == 1); n0 <- sum(y == 0)
+  if (n1 == 0 || n0 == 0) return(NA_real_)
+  (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+
+# one model matrix for several data sets to ensure they all get the same dummy cols
+make_x <- function(dfs) {
+  all <- bind_rows(dfs, .id = "part") |>
+    select(where(\(x) !is.factor(x) || nlevels(droplevels(x)) > 1))
+  x <- model.matrix(~ . - 1, data = select(all, -part, -stay_ID, -circular_transfer))
+  map(set_names(names(dfs)), \(p) x[all$part == p, , drop = FALSE])
+}
+fit_glmnet <- function(x, y) cv.glmnet(x, as.numeric(y), family = "binomial", type.measure = "auc", nfolds = 5)
+
+# imputed model
+x_imp   <- make_x(list(train = train_impute, valid = valid_impute, test = test_impute))
+set.seed(SEED)
+fit_imp <- fit_glmnet(x_imp$train, train_impute$circular_transfer)
+p_valid_imp <- as.numeric(predict(fit_imp, x_imp$valid, s = "lambda.1se", type = "response"))
+
+# complete-case model: predictors with <= cc_max_na missing in training, rows with 0 missing
+cc_vars <- names(train)[colMeans(is.na(train)) <= cc_max_na]
+train_cc <- train |> select(all_of(cc_vars)) |> drop_na()
+valid_complete <- complete.cases(select(valid, all_of(cc_vars)))
+valid_cc <- valid |> select(all_of(cc_vars)) |> filter(valid_complete)
+test_cc  <- test  |> select(all_of(cc_vars)) |> drop_na()
+
+cc_possible <- nrow(train_cc) >= min_cc_rows && sum(train_cc$circular_transfer) >= min_cc_pos &&
+               nrow(valid_cc) >= min_cc_rows && sum(valid_cc$circular_transfer) >= min_cc_pos
+c(train_complete = nrow(train_cc), valid_complete = nrow(valid_cc),
+  valid_complete_positives = sum(valid_cc$circular_transfer))
+
+if (cc_possible) {
+  x_cc   <- make_x(list(train = train_cc, valid = valid_cc, test = test_cc))
+  set.seed(SEED)
+  fit_cc <- fit_glmnet(x_cc$train, train_cc$circular_transfer)
+  auc_cc_valid       <- auc(valid_cc$circular_transfer,
+                            as.numeric(predict(fit_cc, x_cc$valid, s = "lambda.1se", type = "response")))
+  auc_imp_valid_same <- auc(valid$circular_transfer[valid_complete], p_valid_imp[valid_complete])
+  use_imputed <- auc_imp_valid_same >= auc_cc_valid - auc_tolerance
+  decision_reason <- "validation AUC comparison on complete rows"
+} else {
+  auc_cc_valid <- NA_real_; auc_imp_valid_same <- NA_real_
+  use_imputed <- TRUE
+  decision_reason <- "too few complete validation rows or positives for a fair comparison"
+}
+auc_imp_valid_all <- auc(valid$circular_transfer, p_valid_imp)
+
+tibble(model = c("complete case", "imputed (same complete rows)", "imputed (all validation rows)"),
+       validation_auc = c(auc_cc_valid, auc_imp_valid_same, auc_imp_valid_all))
+c(use_imputed = use_imputed, reason = decision_reason)
+```
+
+# Step 5: Test set, export for ML, and window comparison
+
+```{r test-and-export}
+# test AUC of the chosen version (imputed: all test rows; complete case: complete test rows)
+auc_imp_test <- auc(test$circular_transfer,
+                    as.numeric(predict(fit_imp, x_imp$test, s = "lambda.1se", type = "response")))
+if (use_imputed) {
+  auc_test <- auc_imp_test
+  ml_data  <- list(train = train_impute, valid = valid_impute, test = test_impute)
+} else {
+  auc_test <- auc(test_cc$circular_transfer,
+                  as.numeric(predict(fit_cc, x_cc$test, s = "lambda.1se", type = "response")))
+  ml_data  <- list(train = train_cc, valid = valid_cc, test = test_cc)
+}
+
+# export the datasets for ML
+ml_files <- map_chr(names(ml_data), \(part) {
+  path <- file.path(data_dir, paste0("ml_", window, "_", part, suffix, ".rds"))
+  saveRDS(ml_data[[part]], path)
+  path
+})
+ml_files
+
+results <- tibble(
+  window = window, dev_mode = dev_mode,
+  n_stays = nrow(stays), circular_rate = mean(stays$circular_transfer),
+  hub_choice = hub_choice, min_follow_up_days = as.numeric(min_follow_up, "days"),
+  n_train = nrow(train), n_valid = nrow(valid), n_test = nrow(test),
+  direct_return_labels = label_counts$resolved, direct_return_positives = label_counts$positives,
+  auc_cc_valid = auc_cc_valid, auc_imp_valid_same = auc_imp_valid_same,
+  auc_imp_valid_all = auc_imp_valid_all, use_imputed = use_imputed,
+  auc_test = auc_test, auc_imp_test = auc_imp_test)
+saveRDS(results, file.path(data_dir, paste0("results_", window, suffix, ".rds")))
+
+# manifest
+manifest <- list(
+  protocol = "stay-level circular transfer; history rates from recorded-code direct returns, as of book-in",
+  window = window, extract_date = data_end, min_follow_up_days = as.numeric(min_follow_up, "days"),
+  hub_choice = hub_choice, split = c(validation_from = format(val_date), test_from = format(split_date)),
+  early_history_fallback = EARLY_FALLBACK, pooling_strengths = POOLING,
+  seed = SEED, R_version = R.version.string,
+  package_versions = vapply(c("DBI", "duckdb", "glmnet", "dplyr"), \(p) as.character(utils::packageVersion(p)), character(1)),
+  label_counts = label_counts, history_checks = history_checks,
+  file_sha256 = setNames(vapply(ml_files, file_sha256, character(1)), basename(ml_files)),
+  validation_status = paste("Imputation decision:", decision_reason))
+saveRDS(manifest, file.path(data_dir, paste0("data_loading_summary_", window, suffix, ".rds")))
+```
+
+The comparison table reads the results of every window knit so far (run_all.R knits the long window first, then the short one, so the short-window report shows both rows):
+
+```{r window-comparison}
+comparison <- list.files(data_dir, paste0("^results_(long|short)", suffix, "\\.rds$"), full.names = TRUE) |>
+  map(readRDS) |>
+  list_rbind()
+comparison |>
+  mutate(across(where(is.double), \(x) round(x, 3))) |>
+  pivot_longer(-window, names_to = "measure", values_transform = as.character) |>
+  pivot_wider(names_from = window, values_from = value) |>
+  print(n = Inf)
+```
+
+# Notes on feature engineering (ideas, not implemented)
+
+New variables that summarize information in other variables better:
+
+- binary indicator: "do these two cols that should agree not agree" - create new column indicating disagreements between crime variables. does this disagreement / grey area predict circular transfers?
+- Already seen a judge / ever sees a judge / days before transfer they saw a judge / stay length before transfer: not built, because they use information from after the initial book-in (Step 2.3).
+
+How to approach this:
+
+- 1 approach: choose features i expect to matter to predict circular transfers. this would have issues with collinearity
+- 2nd approach: put all features into regularized or random forest \> model selection (used above: penalized logistic regression, glmnet)
+- Collinearity isn't that big of a deal for prediction: collinear predictors don't hurt AUC much, and a penalized logistic regression (glmnet) handles them automatically. The VIF table in the cleaning report documents it.
