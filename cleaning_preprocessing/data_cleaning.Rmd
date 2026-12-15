@@ -39,7 +39,7 @@ All processing and feature engineering related to specific questions — includi
 ## Decision log
 
 | Decision | Choice |
-|----------------------|-------------------------------------------------|
+|-----------------------|-------------------------------------------------|
 | Time window | Book-ins on or after 2022-10-01 (long window), until the 30-day recent-stays cutoff. Stays on or after 2025-01-20 (Trump's second inauguration) are flagged `in_short_window`; the processing document is run once per window and compares them |
 | Stint duplicates | Drop rows flagged duplicate_drop_row, duplicate_likely, duplicate_likely_sameday |
 | Redundancy | Drop only constant, identical, and two-way (code ↔ label) columns. All diagnostics are computed on the long window |
@@ -72,12 +72,13 @@ library(kableExtra)
 
 ```{r params}
 dev_mode            <- params$dev_mode   # FALSE for the final run
+# dev_mode            <- FALSE
 dev_n_stays         <- 5000
 window_start        <- ymd("2022-10-01") # long window (his calendar start)
 short_window_start  <- ymd("2025-01-20") # short window (Trump's second inauguration)
 recent_cutoff_days  <- 30
 min_avg_group       <- 5           # for determines()
-fd_sample_n         <- 20000       # rows used to search for dependencies; any finds are re-checked on the full data
+fd_sample_n         <- 10000       # rows used to search for dependencies; any finds are re-checked on the full data
 lin_max_na          <- 0.20        # linear check only uses numeric columns with at most this share missing
 vif_min_observed    <- 0.70        # VIF block only uses columns that are at least 70% observed
 age_agree_threshold <- 0.95        # min share agreeing before dropping 2 of the 3 age columns
@@ -108,12 +109,22 @@ stopifnot(length(stay_files) > 0, length(stint_files) > 0)
 stay_files; stint_files
 
 detention_stays <-
-  read_csv(stay_files, guess_max = 1e6, na = na_strings, show_col_types = FALSE) |>
+  read_csv(stay_files, guess_max = 1e6, na = na_strings, show_col_types = FALSE,
+           col_types = cols(
+             federal_court_circuit_of_confinement_first   = col_character(),  
+             # replace with the names from above
+             federal_court_circuit_of_confinement_longest = col_character()
+           )) |>
   # date-times stored as text ("2025-02-01 10:57:00 UTC") parsed explicitly
   mutate(across(contains("date_time"), \(x) if (is.character(x)) ymd_hms(x) else x))
 
 detention_stints <-
-  read_csv(stint_files, guess_max = 1e6, na = na_strings, show_col_types = FALSE) |>
+  read_csv(stint_files, guess_max = 1e6, na = na_strings, show_col_types = FALSE,
+           col_types = cols(
+             federal_court_circuit_of_confinement_first   = col_character(),  
+             # replace with the names from above
+             federal_court_circuit_of_confinement_longest = col_character()
+           )) |>
   mutate(across(contains("date_time"), \(x) if (is.character(x)) ymd_hms(x) else x))
 
 # working copies
@@ -128,11 +139,11 @@ log_rows <- function(step) {
 log_rows("loaded")
 
 # take a look at what we've just loaded
-dplyr::glimpse(detention_stays)
-detention_stays |> skimr::skim_without_charts()
+#dplyr::glimpse(detention_stays)
+#detention_stays |> skimr::skim_without_charts()
 
-dplyr::glimpse(detention_stints)
-detention_stints |> skimr::skim_without_charts()
+#dplyr::glimpse(detention_stints)
+#detention_stints |> skimr::skim_without_charts()
 ```
 
 # STEP 2: Exploratory Analysis & Diagnostics
@@ -459,7 +470,7 @@ redundant_stints$cols_to_drop
 
 ## Step 2.7 Character diagnostics
 
-```{r char-diagnostics}
+```{r char-diagnostics, eval = FALSE}
 # identify how many unique values each character variable takes on to determine if any should *NOT* be coded as factors
 stays |> select(where(is.character)) |> summarise(across(everything(), n_distinct)) |> t()
 
@@ -597,7 +608,7 @@ age_drop_stints <- if (age_ok) c("age_at_stay_book_in_approximate",  "birth_year
 
 A more detailed look at how the three age measures disagree:
 
-```{r age-agreement-detail}
+```{r age-agreement-detail, eval = FALSE}
 # EXAMPLE: when age_stay != age_stint != birth_year
 # DIAGNOSIS THE DEPTH OF THE ISSUE:
 # age_at_stint_book_in_approximate 40
@@ -815,7 +826,7 @@ stints <- stints |>
 
 ## Step 4.4 Factor diagnostics
 
-```{r factor_diagnostics}
+```{r factor_diagnostics, eval = FALSE}
 # variables with very many levels: candidates for lumping in the analyses
 stays |>
   select(where(is.factor)) |>
@@ -849,7 +860,7 @@ missing_summary |> print(n = Inf)
 
 ## Step 5.1 Plots of missing data patterns
 
-```{r missing-patterns}
+```{r missing-patterns, eval = FALSE}
 # the variables with the most missingness (with all ~70 columns, md.pattern prints hundreds of pages)
 missing_vars <- c("religion", "initial_bond_set_amount", "case_threat_level", "msc_charge", "ethnicity", "felon", "departure_country", "final_charge", "final_order_date")
 

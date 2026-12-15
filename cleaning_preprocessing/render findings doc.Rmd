@@ -1,0 +1,47 @@
+---
+title: "render findings"
+output: pdf_document
+latex_engine: xelatex
+date: "2026-12-15"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## rmd file to create findings table
+
+```{r}
+library(tidyverse)
+library(kableExtra)
+group_profile <- readRDS("Data/group_profile.rds")
+
+group_profile |>
+  mutate(group = factor(group,
+                        levels = c("never transferred", "transferred, not circular", "circular"),
+                        labels = c("Never transferred", "Transferred, not circular", "Circular transfer"))) |>
+  arrange(group) |>
+  transmute(
+    Group                  = group,
+    `Stays`                = n,
+    `Share`                = share,
+    `Mean days`            = mean_days,
+    `Median days`          = median_days,
+    `Mean transfers`       = mean_transfers,
+    `Mean revisits`        = mean_revisits,
+    `Bed cost`             = bed_cost,
+    `Transport cost`       = transport_cost,
+    `Total cost`           = total_cost) |>
+  kbl(format    = "latex",          # use "html" if knitting to HTML
+      booktabs  = TRUE,
+      align     = c("l", rep("r", 9)),
+      caption   = "Detention stays booked in Mar 8, 2025 -- Mar 8, 2026, by transfer type",
+      format.args = list(big.mark = ","),
+      digits    = c(0, 0, 3, 1, 1, 2, 2, 0, 0, 0)) |>
+  add_header_above(c(" " = 3, "Length of stay" = 2, "Movement" = 2, "Cost per stay (USD)" = 3)) |>
+  kable_styling(latex_options = c("hold_position", "scale_down"), font_size = 9) |>
+  row_spec(3, bold = TRUE) |>        # highlight the circular row
+  footnote(general = c(
+    "Bed cost = mean days x $220 (ICE FY2026 bed-day rate); transport cost = mean transfers x $630 (Reuters charter estimate).",
+    "Mean and median days use completed stays only (3.2% of stays were still open)."),
+    threeparttable = TRUE)

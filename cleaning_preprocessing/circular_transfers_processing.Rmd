@@ -32,6 +32,7 @@ knitr::opts_chunk$set(echo = TRUE)
 ```{r params}
 window               <- params$window
 dev_mode             <- params$dev_mode
+# dev_mode             <- FALSE
 data_dir             <- "../Data"
 suffix               <- if (dev_mode) "_dev" else ""
 hub_change_threshold <- 0.05    # if fewer than 5% of stays change, hubs count as transfers
@@ -72,7 +73,7 @@ c(window = window, n_stays = nrow(stays), n_stints = nrow(stints))
 
 Hierarchies (keep one level per hierarchy, Step 3.1), combinations of two columns that determine a third, and exact linear combinations. Computed in data_cleaning.Rmd on the long window.
 
-```{r dependencies}
+```{r dependencies, eval = FALSE}
 report$redundant_stays$fd |> filter(!two_way) |> print(n = Inf)   # hierarchies
 nrow(report$redundant_stays$fd_combo)                              # A + B -> C (full list in cleaning_report.rds)
 report$redundant_stays$lin_deps                                    # exact linear combinations
@@ -752,7 +753,7 @@ test_impute  <- impute_with(test,  train_medians)    # test uses TRAINING median
 
 Compare the data before and after imputation, to check that the imputation doesn't change the data too much (observed vs. imputed distributions, training data):
 
-```{r imputation-check}
+```{r imputation-check, eval = FALSE}
 imputed_num <- num_cols[map_lgl(num_cols, \(x) anyNA(train[[x]]))]
 imputation_check <- map(imputed_num, \(x) tibble(
   variable        = x,
@@ -788,10 +789,10 @@ auc <- function(y, p) {
 make_x <- function(dfs) {
   all <- bind_rows(dfs, .id = "part") |>
     select(where(\(x) !is.factor(x) || nlevels(droplevels(x)) > 1))
-  x <- model.matrix(~ . - 1, data = select(all, -part, -stay_ID, -circular_transfer))
+  x <- Matrix::sparse.model.matrix(~ . - 1, data = select(all, -part, -stay_ID, -circular_transfer))    # sparse: fits in memory on the full data
   map(set_names(names(dfs)), \(p) x[all$part == p, , drop = FALSE])
 }
-fit_glmnet <- function(x, y) cv.glmnet(x, as.numeric(y), family = "binomial", type.measure = "auc", nfolds = 5)
+fit_glmnet <- function(x, y) cv.glmnet(x, as.numeric(y), family = "binomial", type.measure = "auc", nfolds = 3)
 
 # imputed model
 x_imp   <- make_x(list(train = train_impute, valid = valid_impute, test = test_impute))
@@ -846,6 +847,7 @@ if (use_imputed) {
                   as.numeric(predict(fit_cc, x_cc$test, s = "lambda.1se", type = "response")))
   ml_data  <- list(train = train_cc, valid = valid_cc, test = test_cc)
 }
+colnames(ml_data$train)
 
 # export the datasets for ML
 ml_files <- map_chr(names(ml_data), \(part) {
